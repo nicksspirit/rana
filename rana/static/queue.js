@@ -88,6 +88,7 @@ export class IndexedDBQueueStore {
     if (this._dbPromise) return this._dbPromise;
     this._dbPromise = new Promise((resolve, reject) => {
       if (!this.idbFactory) {
+        this._dbPromise = null;
         reject(new Error("IndexedDB is not available in this environment"));
         return;
       }
@@ -98,8 +99,25 @@ export class IndexedDBQueueStore {
           db.createObjectStore(this.storeName, { keyPath: "id" });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error || new Error("Failed to open IndexedDB"));
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => {
+          this._dbPromise = null;
+        };
+        db.onversionchange = () => {
+          this._dbPromise = null;
+          db.close();
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        this._dbPromise = null;
+        reject(req.error || new Error("Failed to open IndexedDB"));
+      };
+      req.onblocked = () => {
+        this._dbPromise = null;
+        reject(new Error("IndexedDB open blocked"));
+      };
     });
     return this._dbPromise;
   }
@@ -142,6 +160,12 @@ function makeId() {
   return `cap-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
 }
 
+export function classifyUploadStatus(status) {
+  if (status === 200 || status === 201) return "synced";
+  if (status >= 400 && status < 500 && status !== 408 && status !== 429) return "failed";
+  return "retrying";
+}
+
 export class OfflineCaptureQueue {
   constructor(options = {}) {
     this.storage = options.storage || new IndexedDBQueueStore();
@@ -177,7 +201,7 @@ export class OfflineCaptureQueue {
     return [...items].sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
   }
 
-  async enqueue(fileOrBlob, { filename, mimeType, provider } = {}) {
+  async enqueue(fileOrBlob, { filename, mimeType, provider, croppedBlob = null } = {}) {
     const bytes =
       fileOrBlob instanceof Uint8Array
         ? fileOrBlob
@@ -195,6 +219,21 @@ export class OfflineCaptureQueue {
     const resolvedMime = mimeType || fileOrBlob.type || "image/jpeg";
     const storedBlob =
       typeof Blob !== "undefined" ? new Blob([bytes], { type: resolvedMime }) : bytes;
+    let storedCroppedBlob = null;
+    if (croppedBlob) {
+      if (croppedBlob instanceof Blob) {
+        storedCroppedBlob = croppedBlob;
+      } else {
+        const cropBytes =
+          croppedBlob instanceof Uint8Array
+            ? croppedBlob
+            : croppedBlob instanceof ArrayBuffer
+              ? new Uint8Array(croppedBlob)
+              : new Uint8Array(await croppedBlob.arrayBuffer());
+        storedCroppedBlob =
+          typeof Blob !== "undefined" ? new Blob([cropBytes], { type: "image/jpeg" }) : cropBytes;
+      }
+    }
     const sizeBytes = bytes.byteLength ?? fileOrBlob.size ?? 0;
     const now = new Date().toISOString();
     const item = {
@@ -204,6 +243,7 @@ export class OfflineCaptureQueue {
       mimeType: resolvedMime,
       sizeBytes,
       blob: storedBlob,
+      croppedBlob: storedCroppedBlob,
       provider: provider || null,
       status: "pending",
       attempts: 0,
@@ -276,14 +316,22 @@ export class OfflineCaptureQueue {
               ? uploadingItem.blob
               : new Blob([uploadingItem.blob], { type: uploadingItem.mimeType || "image/jpeg" });
           formData.append("file", filePayload, uploadingItem.filename);
+          if (uploadingItem.croppedBlob) {
+            const croppedPayload =
+              uploadingItem.croppedBlob instanceof Blob
+                ? uploadingItem.croppedBlob
+                : new Blob([uploadingItem.croppedBlob], { type: "image/jpeg" });
+            formData.append("cropped_file", croppedPayload, "cropped.jpg");
+          }
 
           const url = uploadingItem.provider
             ? `/api/receipts?provider=${encodeURIComponent(uploadingItem.provider)}`
             : "/api/receipts";
 
           const res = await this.fetchImpl(url, { method: "POST", body: formData });
+          const outcome = classifyUploadStatus(res.status);
 
-          if (res.status === 200 || res.status === 201) {
+          if (outcome === "synced") {
             const receipt = await res.json();
             const syncedItem = {
               ...uploadingItem,
@@ -292,6 +340,7 @@ export class OfflineCaptureQueue {
               duplicate: Boolean(receipt.duplicate),
               lastError: null,
               blob: null,
+              croppedBlob: null,
               updatedAt: new Date().toISOString(),
             };
             await this.storage.put(syncedItem);
@@ -304,7 +353,7 @@ export class OfflineCaptureQueue {
             continue;
           }
 
-          if (res.status === 400 || res.status === 415) {
+          if (outcome === "failed") {
             const body = await res.json().catch(() => null);
             const detail = body?.detail || `Rejected by server (HTTP ${res.status})`;
             const failedItem = {

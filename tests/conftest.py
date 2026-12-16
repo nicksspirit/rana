@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import atexit
 import io
 import os
+import shutil
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -14,6 +16,7 @@ from PIL import Image, ImageDraw, ImageFilter
 
 # Ensure importing rana.app never creates data/rana.db or data/receipt_images/.
 _BOOT_DIR = Path(tempfile.mkdtemp(prefix="rana-pytest-boot-"))
+atexit.register(shutil.rmtree, _BOOT_DIR, True)
 os.environ.setdefault("RANA_DB_PATH", str(_BOOT_DIR / "boot.db"))
 os.environ.setdefault("RANA_IMAGE_DIR", str(_BOOT_DIR / "images"))
 os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
@@ -118,6 +121,7 @@ class StubProvider:
     detail: str = "stub provider"
     result: ReceiptExtraction | None = None
     handler: Callable[[bytes, str, float], ReceiptExtraction] | None = None
+    highlights_handler: Callable[[bytes], tuple[int, int, list[dict[str, Any]]]] | None = None
     error: Exception | None = None
     delay_s: float = 0.0
     calls: list[dict[str, Any]] = field(default_factory=list)
@@ -136,6 +140,13 @@ class StubProvider:
         if self.result is not None:
             return self.result
         return default_extraction()
+
+    def extract_highlights(self, image_bytes: bytes) -> tuple[int, int, list[dict[str, Any]]]:
+        if self.highlights_handler is not None:
+            return self.highlights_handler(image_bytes)
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            w, h = img.size
+        return w, h, []
 
 
 @pytest.fixture(scope="session")

@@ -4,16 +4,24 @@ import re
 
 from rana.schemas import LineItem, ReceiptExtraction
 
+_AMOUNT_TOKEN = r"-?\$?(?:\d{1,3}(?:,\d{3})+\.\d{2}|\d{1,5}[.,]\d{2}|\.\d{2})\s*-?"
+_TAX_FLAG_TAIL = r"(?:\s+(?!(?:AM|PM)\b)[A-Za-z]{1,2})?\s*$"
 _PRICE_AT_END_RE = re.compile(
-    r"(-?\$?\d{0,5}[.,]\d{2})\s*-?\s*(?:[A-Z]{1,2})?\s*$"
+    rf"(?:^|(?<=[\s$]))({_AMOUNT_TOKEN}){_TAX_FLAG_TAIL}",
+    re.IGNORECASE,
 )
 _TWO_PRICES_RE = re.compile(
-    r"\s+(-?\$?\d{0,5}[.,]\d{2})\s+(-?\$?\d{0,5}[.,]\d{2})\s*(?:[A-Z]{1,2})?\s*$"
+    rf"\s+({_AMOUNT_TOKEN})\s+({_AMOUNT_TOKEN}){_TAX_FLAG_TAIL}",
+    re.IGNORECASE,
 )
 _SKIP_ITEM_RE = re.compile(
-    r"SUB\s*TOTAL|\bTAX\b|TOTAL|BALANCE|CHANGE|CASH|TENDER|PAYMENT|"
-    r"AMOUNT|CARD|DEBIT|CREDIT|VISA|MASTERCARD|AMEX|DISCOVER|SAVINGS|YOU SAVED|"
-    r"ITEMS|APPRVL|AUTH|REF\s*#|MEMBER|LOYALTY|REWARDS|POINTS|ACCOUNT",
+    r"\b(?:SUB[\s\-]*TOTAL|TAX|TOTAL|BALANCE|CHANGE|CASH|TENDER|PAYMENT|"
+    r"AMOUNT|CARD|DEBIT|CREDIT|VISA|MASTERCARD|AMEX|DISCOVER|SAVINGS|YOU\s+SAVED|"
+    r"ITEMS|APPRVL|AUTH|MEMBER|LOYALTY|REWARDS|POINTS|ACCOUNT)\b|REF\s*#",
+    re.IGNORECASE,
+)
+_NON_TOTAL_QUALIFIER_RE = re.compile(
+    r"\b(?:SUB[\s\-]*TOTAL|SAVINGS|ITEMS|TAX|DISCOUNT|DISCOUNTS|POINTS|UNITS|QTY)\b",
     re.IGNORECASE,
 )
 _FEE_RE = re.compile(
@@ -21,7 +29,7 @@ _FEE_RE = re.compile(
     re.IGNORECASE,
 )
 _STREET_SUFFIX_RE = re.compile(
-    r"\b(?:Rd|Road|St|Street|Ave|Avenue|Blvd|Boulevard|Dr|Drive|Ln|Lane|Way|Hwy|Highway|Pkwy|Parkway|Ct|Court|Pl|Place|Cir|Circle)\b\.?",
+    r"\b(?:Rd|Road|St|Street|Ave|Avenue|Blvd|Boulevard|Dr|Drive|Ln|Lane|Way|Hwy|Highway|Pkwy|Parkway|Ct|Court|Pl|Place|Cir|Circle|Ter|Terrace)\b\.?",
     re.IGNORECASE,
 )
 _CITY_STATE_ZIP_RE = re.compile(r"\b[A-Za-z .'-]+,\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?\b")
@@ -31,7 +39,7 @@ _DATE_RE = re.compile(
     re.IGNORECASE,
 )
 _CARD_LAST4_PATTERNS = [
-    re.compile(r"(?i)card\s*(?:#|no\.?)?\s*[:#]?\s*[*xX0-9\-]*(\d{4})\b"),
+    re.compile(r"(?i)card\s*(?:number|num|#|(?:no\.?))?\s*[:#]?\s*[*xX0-9\-]*(\d{4})\b"),
     re.compile(r"(?i)(?:acct|account)\s*(?:#|no\.?)?\s*[:#]?\s*[*xX]{2,}[\s\-*xX]*(\d{4})\b"),
     re.compile(r"(?i)(?:visa|mastercard|mc|amex|discover|debit|credit)\s*(?:[*xX\-]+\s*)+(\d{4})\b"),
     re.compile(r"(?i)ending\s+in\s+(\d{4})\b"),
@@ -46,7 +54,14 @@ _QTY_UNIT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(lb|oz|kg|g|ct|pk|ea)?\b\s*(?:
 
 
 def _parse_amount(raw: str) -> float:
-    return float(raw.replace("$", "").replace(",", "."))
+    cleaned = raw.replace("$", "").strip()
+    if "," in cleaned and "." in cleaned:
+        cleaned = cleaned.replace(",", "")
+    else:
+        cleaned = cleaned.replace(",", ".")
+    negative = cleaned.startswith("-") or cleaned.endswith("-")
+    val = float(cleaned.strip("- "))
+    return -abs(val) if negative and val != 0 else val
 
 
 def _extract_merchant(lines: list[str]) -> str | None:
@@ -68,7 +83,7 @@ def _extract_merchant(lines: list[str]) -> str | None:
 
 
 def _extract_address(lines: list[str]) -> str | None:
-    for idx, line in enumerate(lines[:14]):
+    for idx, line in enumerate(lines):
         if re.search(r"\b\d{1,6}\s+.+", line) and _STREET_SUFFIX_RE.search(line):
             addr = line.strip()
             if idx + 1 < len(lines) and _CITY_STATE_ZIP_RE.search(lines[idx + 1]):
@@ -129,9 +144,7 @@ def parse_receipt_text(text: str, *, chunk_index: int = 0) -> ReceiptExtraction:
         elif _FEE_RE.search(upper):
             fees_total = round(fees_total + value, 2)
             has_fees = True
-        elif re.search(r"\bTOTAL\b", upper) and not re.search(
-            r"\b(?:SAVINGS|ITEMS|TAX|DISCOUNT|POINTS|UNITS|QTY)\b", upper
-        ):
+        elif re.search(r"\bTOTAL\b", upper) and not _NON_TOTAL_QUALIFIER_RE.search(upper):
             # Take the LAST total line (handles multi-step totals like Sales Total -> TOTAL).
             total = value
         elif re.search(r"BALANCE|AMOUNT\s+DUE|PAYMENT\s+AMOUNT", upper):

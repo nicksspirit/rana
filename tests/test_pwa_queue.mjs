@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { OfflineCaptureQueue } from "../rana/static/queue.js";
+import { OfflineCaptureQueue, classifyUploadStatus } from "../rana/static/queue.js";
+import { planAutoCropSource, validateAutoCropOutput } from "../rana/static/autocrop.js";
 
 class MemoryQueueStore {
   constructor(backingMap = new Map()) {
@@ -303,4 +304,132 @@ test("item enqueued during an active flush is also flushed without waiting", asy
   const items = await queue.listItems();
   assert.equal(items.length, 2);
   assert.ok(items.every((it) => it.status === "synced"));
+});
+
+test("croppedBlob is persisted, sent as cropped_file alongside original file, and released on sync", async () => {
+  const backing = new Map();
+  const originalBytes = [0xff, 0xd8, 0xff, 0xe0, 11, 22, 33, 44];
+  const croppedBytes = [0xff, 0xd8, 0xff, 0xe0, 99, 88, 77];
+  let receivedFileBytes = null;
+  let receivedCroppedBytes = null;
+  let receivedCroppedName = null;
+
+  const queue = new OfflineCaptureQueue({
+    storage: new MemoryQueueStore(backing),
+    fetchImpl: async (url, init) => {
+      assert.equal(url, "/api/receipts");
+      const filePart = init.body.get("file");
+      const croppedPart = init.body.get("cropped_file");
+      assert.ok(filePart, "expected original file part in FormData");
+      assert.ok(croppedPart, "expected cropped_file part in FormData");
+      receivedFileBytes = Array.from(new Uint8Array(await filePart.arrayBuffer()));
+      receivedCroppedBytes = Array.from(new Uint8Array(await croppedPart.arrayBuffer()));
+      receivedCroppedName = croppedPart.name;
+      return new Response(JSON.stringify({ id: 91, duplicate: false, status: "ok" }), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      });
+    },
+    pollIntervalMs: 0,
+  });
+
+  const queued = await queue.enqueue(makeBlob(originalBytes, "image/jpeg"), {
+    filename: "orig.jpg",
+    mimeType: "image/jpeg",
+    croppedBlob: makeBlob(croppedBytes, "image/jpeg"),
+  });
+
+  // Persisted before flush
+  const [beforeFlush] = await queue.listItems();
+  assert.equal(beforeFlush.id, queued.id);
+  assert.ok(beforeFlush.croppedBlob instanceof Blob);
+
+  const result = await queue.flush();
+  assert.equal(result.uploaded, 1);
+  assert.deepEqual(receivedFileBytes, originalBytes);
+  assert.deepEqual(receivedCroppedBytes, croppedBytes);
+  assert.equal(receivedCroppedName, "cropped.jpg");
+
+  // Both blobs freed once synced
+  const [afterFlush] = await queue.listItems();
+  assert.equal(afterFlush.status, "synced");
+  assert.equal(afterFlush.blob, null);
+  assert.equal(afterFlush.croppedBlob, null);
+});
+
+test("classifyUploadStatus and flush mark 413/422 failed without blocking subsequent pending items", async () => {
+  assert.equal(classifyUploadStatus(200), "synced");
+  assert.equal(classifyUploadStatus(201), "synced");
+  assert.equal(classifyUploadStatus(413), "failed");
+  assert.equal(classifyUploadStatus(422), "failed");
+  assert.equal(classifyUploadStatus(408), "retrying");
+  assert.equal(classifyUploadStatus(429), "retrying");
+  assert.equal(classifyUploadStatus(503), "retrying");
+
+  const backing = new Map();
+  let callIdx = 0;
+  const queue = new OfflineCaptureQueue({
+    storage: new MemoryQueueStore(backing),
+    fetchImpl: async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return new Response(JSON.stringify({ detail: "File too large (max 25 MB)" }), {
+          status: 413,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (callIdx === 2) {
+        return new Response(JSON.stringify({ detail: "Unprocessable" }), {
+          status: 422,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ id: 303, duplicate: false, status: "ok" }), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      });
+    },
+    pollIntervalMs: 0,
+  });
+
+  await queue.enqueue(makeBlob([1, 2, 3]), { filename: "huge.png", mimeType: "image/png" });
+  await queue.enqueue(makeBlob([4, 5, 6]), { filename: "bad.png", mimeType: "image/png" });
+  await queue.enqueue(makeBlob([7, 8, 9]), { filename: "good.png", mimeType: "image/png" });
+
+  const result = await queue.flush();
+  assert.equal(result.stopped, false);
+  assert.equal(result.failed, 2);
+  assert.equal(result.uploaded, 1);
+
+  const items = await queue.listItems();
+  assert.equal(items[0].status, "failed");
+  assert.equal(items[1].status, "failed");
+  assert.equal(items[2].status, "synced");
+  assert.equal(items[2].receiptId, 303);
+});
+
+test("planAutoCropSource and validateAutoCropOutput preserve tall receipts and reject bad crops", () => {
+  const tall = planAutoCropSource(600, 3600);
+  assert.equal(tall.skip, true);
+  assert.equal(tall.reason, "already-tall");
+
+  const phone = planAutoCropSource(3000, 4000);
+  assert.equal(phone.skip, false);
+  assert.equal(phone.width, 1800);
+  assert.equal(phone.height, 2400);
+
+  assert.equal(
+    validateAutoCropOutput({ srcW: 1800, srcH: 2400, outW: 450, outH: 2160 }),
+    true
+  );
+  // Reject narrow smudge on wide source
+  assert.equal(
+    validateAutoCropOutput({ srcW: 1200, srcH: 1600, outW: 210, outH: 900 }),
+    false
+  );
+  // Reject full-frame no-op (areaRatio > 0.95)
+  assert.equal(
+    validateAutoCropOutput({ srcW: 1800, srcH: 2400, outW: 1790, outH: 2380 }),
+    false
+  );
 });

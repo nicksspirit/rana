@@ -5,10 +5,12 @@ import io
 import os
 import sqlite3
 import tempfile
-from collections.abc import Iterator
+import threading
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from PIL import Image, UnidentifiedImageError
 
@@ -66,7 +68,6 @@ class ImageStore:
 
     def __init__(self, image_dir: Path) -> None:
         self.image_dir = image_dir
-        self.image_dir.mkdir(parents=True, exist_ok=True)
 
     def save(self, sha256: str, ext: str, data: bytes) -> str:
         key = f"{sha256}.{ext}"
@@ -147,19 +148,102 @@ CREATE TABLE IF NOT EXISTS receipt_chunks (
     item_count INTEGER NOT NULL DEFAULT 0,
     extracted_total REAL
 );
+
+CREATE INDEX IF NOT EXISTS idx_line_items_receipt_id ON line_items(receipt_id, position);
+CREATE INDEX IF NOT EXISTS idx_receipt_chunks_receipt_id ON receipt_chunks(receipt_id, chunk_index);
 """
+
+
+def summarize_chunk_counts(chunks: Sequence[ChunkRecord], status: ReceiptStatus) -> tuple[int, int, int]:
+    chunks_total = len(chunks) if chunks else 1
+    chunks_succeeded = sum(1 for c in chunks if c.status == "ok") if chunks else (0 if status == "unreadable" else 1)
+    chunks_failed = sum(1 for c in chunks if c.status == "failed") if chunks else 0
+    return chunks_total, chunks_succeeded, chunks_failed
+
+
+def _row_to_receipt_out(
+    row: Mapping[str, Any],
+    item_rows: Sequence[Mapping[str, Any]],
+    chunk_rows: Sequence[Mapping[str, Any]],
+    *,
+    duplicate: bool = False,
+) -> ReceiptOut:
+    rid = int(row["id"])
+    return ReceiptOut(
+        id=rid,
+        status=row["status"],
+        unreadable_reason=row["unreadable_reason"],
+        duplicate=duplicate,
+        image_path=row["image_path"],
+        image_size_bytes=row["image_size_bytes"],
+        image_sha256=row["image_sha256"],
+        image_url=f"/api/receipts/{rid}/image",
+        mime_type=row["mime_type"],
+        provider=row["provider"],
+        fallback_from=row["fallback_from"],
+        enrichment_error=row["enrichment_error"],
+        merchant=row["merchant"],
+        address=row["address"],
+        receipt_date=row["receipt_date"],
+        subtotal=row["subtotal"],
+        tax=row["tax"],
+        fees=row["fees"],
+        total=row["total"],
+        card_last4=row["card_last4"],
+        raw_text=row["raw_text"],
+        line_items=[
+            LineItem(
+                name=r["name"],
+                price=r["price"],
+                quantity=r["quantity"],
+                unit=r["unit"],
+                raw_line=r["raw_line"],
+                chunk_index=r["chunk_index"],
+            )
+            for r in item_rows
+        ],
+        chunks_total=row["chunks_total"],
+        chunks_succeeded=row["chunks_succeeded"],
+        chunks_failed=row["chunks_failed"],
+        chunks=[
+            ChunkRecord(
+                chunk_index=r["chunk_index"],
+                y_start=r["y_start"],
+                y_end=r["y_end"],
+                status=r["status"],
+                error=r["error"],
+                raw_text=r["raw_text"],
+                item_count=r["item_count"],
+                extracted_total=r["extracted_total"],
+            )
+            for r in chunk_rows
+        ],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
 
 
 class ReceiptRepository:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.executescript(_SCHEMA_SQL)
+        self._initialized = False
+        self._init_lock = threading.Lock()
+
+    def initialize(self) -> None:
+        if self._initialized:
+            return
+        with self._init_lock:
+            if self._initialized:
+                return
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.db_path, timeout=30.0)) as conn:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.executescript(_SCHEMA_SQL)
+            self._initialized = True
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
+        self.initialize()
         with closing(sqlite3.connect(self.db_path, timeout=30.0)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys=ON;")
@@ -177,44 +261,14 @@ class ReceiptRepository:
             "FROM receipt_chunks WHERE receipt_id = ? ORDER BY chunk_index ASC",
             (rid,),
         ).fetchall()
-
-        return ReceiptOut(
-            id=rid,
-            status=row["status"],
-            unreadable_reason=row["unreadable_reason"],
-            duplicate=duplicate,
-            image_path=row["image_path"],
-            image_size_bytes=row["image_size_bytes"],
-            image_sha256=row["image_sha256"],
-            image_url=f"/api/receipts/{rid}/image",
-            mime_type=row["mime_type"],
-            provider=row["provider"],
-            fallback_from=row["fallback_from"],
-            enrichment_error=row["enrichment_error"],
-            merchant=row["merchant"],
-            address=row["address"],
-            receipt_date=row["receipt_date"],
-            subtotal=row["subtotal"],
-            tax=row["tax"],
-            fees=row["fees"],
-            total=row["total"],
-            card_last4=row["card_last4"],
-            raw_text=row["raw_text"],
-            line_items=[LineItem(**dict(r)) for r in item_rows],
-            chunks_total=row["chunks_total"],
-            chunks_succeeded=row["chunks_succeeded"],
-            chunks_failed=row["chunks_failed"],
-            chunks=[ChunkRecord(**dict(r)) for r in chunk_rows],
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
-        )
+        return _row_to_receipt_out(row, item_rows, chunk_rows, duplicate=duplicate)
 
     def _insert_children(
         self,
         conn: sqlite3.Connection,
         receipt_id: int,
-        items: list[LineItem],
-        chunks: list[ChunkRecord],
+        items: Sequence[LineItem],
+        chunks: Sequence[ChunkRecord],
     ) -> None:
         conn.executemany(
             "INSERT INTO line_items (receipt_id, position, name, price, quantity, unit, raw_line, chunk_index) "
@@ -256,7 +310,30 @@ class ReceiptRepository:
     def list_receipts(self, limit: int = 100) -> list[ReceiptOut]:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM receipts ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-            return [self._build_receipt_out(conn, r) for r in rows]
+            if not rows:
+                return []
+            ids = [int(r["id"]) for r in rows]
+            placeholders = ",".join("?" for _ in ids)
+            item_rows = conn.execute(
+                f"SELECT receipt_id, name, price, quantity, unit, raw_line, chunk_index "
+                f"FROM line_items WHERE receipt_id IN ({placeholders}) ORDER BY receipt_id, position ASC",
+                ids,
+            ).fetchall()
+            chunk_rows = conn.execute(
+                f"SELECT receipt_id, chunk_index, y_start, y_end, status, error, raw_text, item_count, extracted_total "
+                f"FROM receipt_chunks WHERE receipt_id IN ({placeholders}) ORDER BY receipt_id, chunk_index ASC",
+                ids,
+            ).fetchall()
+            items_by_id: dict[int, list[sqlite3.Row]] = {rid: [] for rid in ids}
+            for ir in item_rows:
+                items_by_id[int(ir["receipt_id"])].append(ir)
+            chunks_by_id: dict[int, list[sqlite3.Row]] = {rid: [] for rid in ids}
+            for cr in chunk_rows:
+                chunks_by_id[int(cr["receipt_id"])].append(cr)
+            return [
+                _row_to_receipt_out(r, items_by_id[int(r["id"])], chunks_by_id[int(r["id"])])
+                for r in rows
+            ]
 
     def create_receipt(
         self,
@@ -271,12 +348,10 @@ class ReceiptRepository:
         fallback_from: str | None,
         enrichment_error: str | None,
         extraction: ReceiptExtraction,
-        chunks: list[ChunkRecord],
+        chunks: Sequence[ChunkRecord],
     ) -> ReceiptOut:
         now = _utc_now()
-        chunks_total = len(chunks) if chunks else 1
-        chunks_succeeded = sum(1 for c in chunks if c.status == "ok") if chunks else (0 if status == "unreadable" else 1)
-        chunks_failed = sum(1 for c in chunks if c.status == "failed") if chunks else 0
+        chunks_total, chunks_succeeded, chunks_failed = summarize_chunk_counts(chunks, status)
 
         with self._connect() as conn:
             cur = conn.execute(
@@ -333,12 +408,10 @@ class ReceiptRepository:
         fallback_from: str | None,
         enrichment_error: str | None,
         extraction: ReceiptExtraction,
-        chunks: list[ChunkRecord],
+        chunks: Sequence[ChunkRecord],
     ) -> ReceiptOut | None:
         now = _utc_now()
-        chunks_total = len(chunks) if chunks else 1
-        chunks_succeeded = sum(1 for c in chunks if c.status == "ok") if chunks else (0 if status == "unreadable" else 1)
-        chunks_failed = sum(1 for c in chunks if c.status == "failed") if chunks else 0
+        chunks_total, chunks_succeeded, chunks_failed = summarize_chunk_counts(chunks, status)
 
         with self._connect() as conn:
             existing = conn.execute("SELECT id FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
@@ -396,48 +469,50 @@ class ReceiptRepository:
         fallback_from: str | None,
         enrichment_error: str | None,
         extraction: ReceiptExtraction,
-        chunks: list[ChunkRecord],
+        chunks: Sequence[ChunkRecord],
+        expected_sha256: str | None = None,
     ) -> ReceiptOut | None:
         now = _utc_now()
-        chunks_total = len(chunks) if chunks else 1
-        chunks_succeeded = sum(1 for c in chunks if c.status == "ok") if chunks else (0 if status == "unreadable" else 1)
-        chunks_failed = sum(1 for c in chunks if c.status == "failed") if chunks else 0
+        chunks_total, chunks_succeeded, chunks_failed = summarize_chunk_counts(chunks, status)
 
         with self._connect() as conn:
-            existing = conn.execute("SELECT id FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
-            if not existing:
-                return None
-            conn.execute(
-                """
+            where_clause = "WHERE id = ?" if expected_sha256 is None else "WHERE id = ? AND image_sha256 = ?"
+            params: tuple[Any, ...] = (
+                status,
+                unreadable_reason,
+                provider,
+                fallback_from,
+                enrichment_error,
+                extraction.merchant,
+                extraction.address,
+                extraction.receipt_date,
+                extraction.subtotal,
+                extraction.tax,
+                extraction.fees,
+                extraction.total,
+                extraction.card_last4,
+                extraction.raw_text,
+                chunks_total,
+                chunks_succeeded,
+                chunks_failed,
+                now,
+                receipt_id,
+            )
+            if expected_sha256 is not None:
+                params = (*params, expected_sha256)
+            cur = conn.execute(
+                f"""
                 UPDATE receipts SET
                     status = ?, unreadable_reason = ?, provider = ?, fallback_from = ?,
                     enrichment_error = ?, merchant = ?, address = ?, receipt_date = ?,
                     subtotal = ?, tax = ?, fees = ?, total = ?, card_last4 = ?, raw_text = ?,
                     chunks_total = ?, chunks_succeeded = ?, chunks_failed = ?, updated_at = ?
-                WHERE id = ?
+                {where_clause}
                 """,
-                (
-                    status,
-                    unreadable_reason,
-                    provider,
-                    fallback_from,
-                    enrichment_error,
-                    extraction.merchant,
-                    extraction.address,
-                    extraction.receipt_date,
-                    extraction.subtotal,
-                    extraction.tax,
-                    extraction.fees,
-                    extraction.total,
-                    extraction.card_last4,
-                    extraction.raw_text,
-                    chunks_total,
-                    chunks_succeeded,
-                    chunks_failed,
-                    now,
-                    receipt_id,
-                ),
+                params,
             )
+            if cur.rowcount == 0:
+                return None
             conn.execute("DELETE FROM line_items WHERE receipt_id = ?", (receipt_id,))
             conn.execute("DELETE FROM receipt_chunks WHERE receipt_id = ?", (receipt_id,))
             self._insert_children(conn, receipt_id, extraction.line_items, chunks)

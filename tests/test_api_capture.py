@@ -290,6 +290,8 @@ def test_pwa_endpoints_return_200_and_valid_manifest(app_factory) -> None:
         "/static/icons/icon-192.png",
         "/static/icons/icon-512.png",
         "/static/queue.js",
+        "/static/autocrop.js",
+        "/static/vendor/scanic.js",
         "/static/app.js",
         "/static/styles.css",
     ):
@@ -384,3 +386,265 @@ def test_parser_total_savings_guard_and_hyphenated_subtotal() -> None:
     # Assert
     assert parsed.subtotal == pytest.approx(41.00)
     assert parsed.total == pytest.approx(45.12)
+
+
+def test_new_seasons_regression_address_trailing_minus_and_card_number_pii() -> None:
+    # Arrange
+    from rana.parser import _parse_amount
+    from rana.sanitize import sanitize_extraction
+
+    raw_text = "\n".join(
+        [
+            "NEW SEASONS MARKET",
+            "Welcome to Progress Ridge",
+            "Cashier: Alex",
+            "12/15/26 05:14 PM",
+            "ORGANIC BANANAS 2.49",
+            "SOURDOUGH BOULE 5.99",
+            "LOCAL KOMBUCHA 3.25",
+            "MEMBER COUPON 3.00-",
+            "MP BAG IT FORWARD 0.05-",
+            "SUBTOTAL 8.68",
+            "TAX 0.00",
+            "TOTAL 8.68",
+            "Card Number: ****9876",
+            "AUTH CODE 441299",
+            "Thank you for shopping with us!",
+            "14805 SW Barrows Road",
+            "Beaverton, OR 97007",
+            "Store Phone: (503) 555-0199",
+        ]
+    )
+
+    # Act
+    parsed = parse_receipt_text(raw_text)
+    sanitized = sanitize_extraction(parsed)
+
+    # Assert
+    assert _parse_amount("0.05-") == pytest.approx(-0.05)
+    assert _parse_amount("-$1.25") == pytest.approx(-1.25)
+    assert sanitized.merchant == "NEW SEASONS"
+    assert sanitized.address == "14805 SW Barrows Road, Beaverton, OR 97007"
+    assert sanitized.receipt_date == "12/15/26"
+    assert sanitized.total == pytest.approx(8.68)
+    assert sanitized.card_last4 == "9876"
+
+    bag_item = next(it for it in sanitized.line_items if "BAG IT FORWARD" in it.name)
+    assert bag_item.price == pytest.approx(-0.05)
+
+    assert "****9876" not in sanitized.raw_text
+    assert "9876" not in sanitized.raw_text
+    assert "555-0199" not in sanitized.raw_text
+
+
+def test_optional_cropped_file_on_upload_and_retake_preserves_original_bytes(
+    app_factory,
+) -> None:
+    # Arrange
+    orig_bytes = make_readable_image(fmt="PNG", width=500, height=700, seed=101)
+    cropped_bytes = make_readable_image(fmt="JPEG", width=320, height=480, seed=102)
+    retake_orig_bytes = make_readable_image(fmt="PNG", width=520, height=720, seed=103)
+    retake_cropped_bytes = make_readable_image(fmt="JPEG", width=300, height=460, seed=104)
+
+    seen_sizes: list[tuple[int, int]] = []
+
+    def handler(image_bytes: bytes, mime_type: str, timeout_s: float) -> ReceiptExtraction:
+        with Image.open(io.BytesIO(image_bytes)) as seen:
+            seen_sizes.append(seen.size)
+        return ReceiptExtraction(
+            raw_text="CROP MART\nAPPLES 4.00\nTOTAL 4.00",
+            merchant="CROP MART",
+            line_items=[LineItem(name="APPLES", price=4.00, raw_line="APPLES 4.00")],
+            total=4.00,
+            readable=True,
+        )
+
+    client, settings, _ = app_factory(providers={"ocria-nano": StubProvider(handler=handler)})
+
+    # Act: upload with valid cropped_file
+    up_res = client.post(
+        "/api/receipts",
+        files={
+            "file": ("orig.png", orig_bytes, "image/png"),
+            "cropped_file": ("crop.jpg", cropped_bytes, "image/jpeg"),
+        },
+    )
+
+    # Assert upload
+    assert up_res.status_code == 201
+    up_body = up_res.json()
+    assert up_body["image_sha256"] == hashlib.sha256(orig_bytes).hexdigest()
+    assert (settings.image_dir / Path(up_body["image_path"]).name).read_bytes() == orig_bytes
+    assert seen_sizes == [(320, 480)]
+
+    # Act: retake with valid cropped_file
+    rt_res = client.post(
+        f"/api/receipts/{up_body['id']}/retake",
+        files={
+            "file": ("retake_orig.png", retake_orig_bytes, "image/png"),
+            "cropped_file": ("retake_crop.jpg", retake_cropped_bytes, "image/jpeg"),
+        },
+    )
+
+    # Assert retake
+    assert rt_res.status_code == 200
+    rt_body = rt_res.json()
+    assert rt_body["image_sha256"] == hashlib.sha256(retake_orig_bytes).hexdigest()
+    assert (settings.image_dir / Path(rt_body["image_path"]).name).read_bytes() == retake_orig_bytes
+    assert seen_sizes == [(320, 480), (300, 460)]
+
+    # Act: upload with invalid cropped_file falls back gracefully to original file
+    fallback_orig = make_readable_image(fmt="PNG", width=440, height=640, seed=105)
+    fb_res = client.post(
+        "/api/receipts",
+        files={
+            "file": ("fb.png", fallback_orig, "image/png"),
+            "cropped_file": ("bad.txt", b"not an image", "text/plain"),
+        },
+    )
+    assert fb_res.status_code == 201
+    assert seen_sizes[-1] == (440, 640)
+
+
+def test_reprocess_endpoint_reprocesses_existing_ok_receipt(app_factory) -> None:
+    # Arrange
+    calls = 0
+
+    def handler(image_bytes: bytes, mime_type: str, timeout_s: float) -> ReceiptExtraction:
+        nonlocal calls
+        calls += 1
+        total = 10.00 if calls == 1 else 12.34
+        return ReceiptExtraction(
+            raw_text=f"REPROCESS MART\nITEM {total:.2f}\nTOTAL {total:.2f}",
+            merchant="REPROCESS MART",
+            line_items=[LineItem(name="ITEM", price=total, raw_line=f"ITEM {total:.2f}")],
+            total=total,
+            readable=True,
+        )
+
+    client, _, _ = app_factory(providers={"ocria-nano": StubProvider(handler=handler)})
+    raw_bytes = make_readable_image(fmt="PNG", seed=201)
+    created = client.post("/api/receipts", files={"file": ("r.png", raw_bytes, "image/png")})
+    assert created.status_code == 201
+    rid = created.json()["id"]
+    assert created.json()["status"] == "ok"
+    assert created.json()["total"] == pytest.approx(10.00)
+
+    # Act
+    reproc = client.post(f"/api/receipts/{rid}/reprocess")
+
+    # Assert
+    assert reproc.status_code == 200
+    body = reproc.json()
+    assert body["id"] == rid
+    assert body["status"] == "ok"
+    assert body["provider"] == "ocria-nano"
+    assert body["total"] == pytest.approx(12.34)
+    assert calls == 2
+
+    missing = client.post("/api/receipts/99999/reprocess")
+    assert missing.status_code == 404
+
+
+def test_highlights_endpoint_stub_classifies_fields_and_strips_pii(app_factory) -> None:
+    # Arrange
+    def highlights_handler(image_bytes: bytes):
+        return (
+            400,
+            600,
+            [
+                {"x": 0.1, "y": 0.05, "w": 0.5, "h": 0.06, "text": "TEST MARKET", "confidence": 0.99},
+                {"x": 0.1, "y": 0.12, "w": 0.6, "h": 0.04, "text": "Main:(503) 555-1234", "confidence": 0.95},
+                {"x": 0.1, "y": 0.18, "w": 0.6, "h": 0.04, "text": "LOYALTY # 99887766", "confidence": 0.94},
+                {"x": 0.1, "y": 0.24, "w": 0.6, "h": 0.04, "text": "123 Main St, Portland, OR 97201", "confidence": 0.97},
+                {"x": 0.1, "y": 0.30, "w": 0.4, "h": 0.04, "text": "01/15/25", "confidence": 0.96},
+                {"x": 0.1, "y": 0.40, "w": 0.5, "h": 0.04, "text": "MILK 4.50", "confidence": 0.98},
+                {"x": 0.1, "y": 0.50, "w": 0.5, "h": 0.04, "text": "TAX 0.00", "confidence": 0.98},
+                {"x": 0.1, "y": 0.60, "w": 0.5, "h": 0.05, "text": "TOTAL 12.50", "confidence": 0.99},
+            ],
+        )
+
+    stub = StubProvider(
+        result=ReceiptExtraction(
+            raw_text="TEST MARKET\n123 Main St, Portland, OR 97201\n01/15/25\nMILK 4.50\nTAX 0.00\nTOTAL 12.50",
+            merchant="TEST MARKET",
+            address="123 Main St, Portland, OR 97201",
+            receipt_date="01/15/25",
+            tax=0.0,
+            total=12.50,
+            line_items=[LineItem(name="MILK", price=4.50, raw_line="MILK 4.50")],
+            readable=True,
+        ),
+        highlights_handler=highlights_handler,
+    )
+    client, _, _ = app_factory(providers={"ocria-nano": stub})
+    raw_bytes = make_readable_image(fmt="PNG", seed=301)
+    created = client.post("/api/receipts", files={"file": ("r.png", raw_bytes, "image/png")})
+    rid = created.json()["id"]
+
+    # Act
+    res = client.get(f"/api/receipts/{rid}/highlights")
+
+    # Assert
+    assert res.status_code == 200
+    body = res.json()
+    assert body["receipt_id"] == rid
+    assert body["provider"] == "ocria-nano"
+    assert body["image_width"] == 400
+    assert body["image_height"] == 600
+
+    by_text = {b["text"]: b for b in body["boxes"]}
+    assert by_text["TEST MARKET"]["kind"] == "merchant"
+    assert by_text["123 Main St, Portland, OR 97201"]["kind"] == "address"
+    assert by_text["01/15/25"]["kind"] == "date"
+    assert by_text["MILK 4.50"]["kind"] == "item"
+    assert by_text["TAX 0.00"]["kind"] == "tax"
+    assert by_text["TOTAL 12.50"]["kind"] == "total"
+
+    serialized = json.dumps(body)
+    assert "555-1234" not in serialized
+    assert "99887766" not in serialized
+    assert client.get("/api/receipts/99999/highlights").status_code == 404
+
+
+def test_real_ocria_nano_highlights_safeway_normalized_and_no_phone_leak(
+    app_factory, real_ocria_provider
+) -> None:
+    # Arrange
+    sample_path = SAMPLE_RECEIPTS_DIR / "reciept_20250329_20481396.png"
+    assert sample_path.exists()
+    client, _, _ = app_factory(providers={"ocria-nano": real_ocria_provider})
+    up = client.post(
+        "/api/receipts",
+        files={"file": (sample_path.name, sample_path.read_bytes(), "image/png")},
+    )
+    assert up.status_code == 201
+    rid = up.json()["id"]
+
+    # Act
+    res = client.get(f"/api/receipts/{rid}/highlights")
+
+    # Assert
+    assert res.status_code == 200
+    body = res.json()
+    assert body["receipt_id"] == rid
+    assert body["provider"] == "ocria-nano"
+    assert body["image_width"] > 0
+    assert body["image_height"] > 0
+    assert len(body["boxes"]) >= 5
+
+    kinds = {b["kind"] for b in body["boxes"]}
+    assert "merchant" in kinds
+    assert "total" in kinds
+
+    for box in body["boxes"]:
+        assert 0.0 <= box["x"] <= 1.0
+        assert 0.0 <= box["y"] <= 1.0
+        assert 0.0 <= box["w"] <= 1.0
+        assert 0.0 <= box["h"] <= 1.0
+        assert box["text"].strip()
+
+    serialized = json.dumps(body)
+    assert "590-0543" not in serialized
+    assert "590-0411" not in serialized
+    assert "(503)" not in serialized

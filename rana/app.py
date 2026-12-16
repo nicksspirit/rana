@@ -12,7 +12,7 @@ MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 from rana.config import Settings, load_settings
 from rana.pipeline import DuplicateReceiptError, ReceiptNotFoundError, ReceiptPipeline
 from rana.providers import ProviderRegistry
-from rana.schemas import ReceiptOut, ReceiptStatus
+from rana.schemas import ReceiptHighlightsOut, ReceiptOut, ReceiptStatus
 from rana.storage import ImageStore, ReceiptRepository, UnsupportedMediaError
 
 
@@ -51,14 +51,26 @@ def create_app(
             receipts = [r for r in receipts if r.status == status]
         return {"receipts": receipts, "total": len(receipts)}
 
+    async def _read_optional_cropped(
+        cropped_file: UploadFile | None,
+    ) -> tuple[bytes | None, str | None, str | None]:
+        if cropped_file is None:
+            return None, None, None
+        cropped_data = await cropped_file.read(MAX_UPLOAD_BYTES + 1)
+        if not cropped_data or len(cropped_data) > MAX_UPLOAD_BYTES:
+            return None, None, None
+        return cropped_data, cropped_file.filename, cropped_file.content_type
+
     @app.post("/api/receipts", response_model=ReceiptOut)
     async def upload_receipt(
         file: UploadFile = File(...),
+        cropped_file: UploadFile | None = File(default=None),
         provider: str | None = None,
     ) -> JSONResponse:
-        data = await file.read()
+        data = await file.read(MAX_UPLOAD_BYTES + 1)
         if len(data) > MAX_UPLOAD_BYTES:
             raise HTTPException(status_code=413, detail="File too large (max 25 MB)")
+        cropped_data, cropped_name, cropped_type = await _read_optional_cropped(cropped_file)
         try:
             receipt, created = await run_in_threadpool(
                 pipe.ingest,
@@ -66,6 +78,9 @@ def create_app(
                 filename=file.filename,
                 content_type=file.content_type,
                 provider=provider,
+                cropped_bytes=cropped_data,
+                cropped_filename=cropped_name,
+                cropped_content_type=cropped_type,
             )
         except UnsupportedMediaError as exc:
             raise HTTPException(status_code=415, detail=str(exc)) from exc
@@ -99,11 +114,13 @@ def create_app(
     async def retake_receipt(
         receipt_id: int,
         file: UploadFile = File(...),
+        cropped_file: UploadFile | None = File(default=None),
         provider: str | None = None,
     ) -> ReceiptOut:
-        data = await file.read()
+        data = await file.read(MAX_UPLOAD_BYTES + 1)
         if len(data) > MAX_UPLOAD_BYTES:
             raise HTTPException(status_code=413, detail="File too large (max 25 MB)")
+        cropped_data, cropped_name, cropped_type = await _read_optional_cropped(cropped_file)
         try:
             return await run_in_threadpool(
                 pipe.retake,
@@ -112,6 +129,9 @@ def create_app(
                 filename=file.filename,
                 content_type=file.content_type,
                 provider=provider,
+                cropped_bytes=cropped_data,
+                cropped_filename=cropped_name,
+                cropped_content_type=cropped_type,
             )
         except ReceiptNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -121,10 +141,24 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/receipts/{receipt_id}/enrich", response_model=ReceiptOut)
-    def enrich_receipt(receipt_id: int, provider: str | None = None) -> ReceiptOut:
+    async def enrich_receipt(receipt_id: int, provider: str | None = None) -> ReceiptOut:
         target = provider or reg.default_provider_name
         try:
-            return pipe.enrich(receipt_id, provider=target)
+            return await run_in_threadpool(pipe.enrich, receipt_id, provider=target)
+        except ReceiptNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/receipts/{receipt_id}/reprocess", response_model=ReceiptOut)
+    async def reprocess_receipt(receipt_id: int, provider: str | None = None) -> ReceiptOut:
+        try:
+            return await run_in_threadpool(pipe.enrich, receipt_id, provider=provider)
+        except ReceiptNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/receipts/{receipt_id}/highlights", response_model=ReceiptHighlightsOut)
+    async def get_receipt_highlights(receipt_id: int) -> ReceiptHighlightsOut:
+        try:
+            return await run_in_threadpool(pipe.get_highlights, receipt_id)
         except ReceiptNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

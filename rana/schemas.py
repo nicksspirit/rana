@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Literal
 
@@ -7,6 +8,7 @@ from pydantic import BaseModel, Field, field_validator
 
 
 ReceiptStatus = Literal["ok", "unreadable", "partial"]
+HighlightKind = Literal["merchant", "address", "date", "item", "tax", "total", "text"]
 
 
 def as_number(value: Any) -> float | None:
@@ -14,13 +16,15 @@ def as_number(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        val = float(value)
+        return val if math.isfinite(val) else None
     if isinstance(value, str):
         cleaned = value.replace("$", "").replace(",", "").strip()
         match = re.match(r"^([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s+[A-Za-z]{1,3})?$", cleaned)
         if match:
             try:
-                return float(match.group(1))
+                val = float(match.group(1))
+                return val if math.isfinite(val) else None
             except ValueError:
                 return None
     return None
@@ -103,6 +107,24 @@ class ReceiptOut(BaseModel):
     chunks: list[ChunkRecord] = Field(default_factory=list)
     created_at: str
     updated_at: str
+
+
+class HighlightBox(BaseModel):
+    x: float
+    y: float
+    w: float
+    h: float
+    text: str
+    confidence: float | None = None
+    kind: HighlightKind = "text"
+
+
+class ReceiptHighlightsOut(BaseModel):
+    receipt_id: int
+    provider: str
+    image_width: int
+    image_height: int
+    boxes: list[HighlightBox] = Field(default_factory=list)
 
 
 def normalize_extraction_dict(data: dict[str, Any]) -> dict[str, Any]:

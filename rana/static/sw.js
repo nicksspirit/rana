@@ -1,9 +1,11 @@
-const CACHE_NAME = "rana-shell-v2";
+const CACHE_NAME = "rana-shell-v4";
 const APP_SHELL = [
   "/",
   "/manifest.webmanifest",
   "/static/styles.css",
   "/static/queue.js",
+  "/static/autocrop.js",
+  "/static/vendor/scanic.js",
   "/static/app.js",
   "/static/icons/icon-192.png",
   "/static/icons/icon-512.png",
@@ -38,14 +40,29 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Navigation requests: network-first, falling back to cached app shell "/".
+async function fetchWithTimeout(request, timeoutMs = 3500) {
+  const controller = new AbortController();
+  const timerId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(request, { signal: controller.signal });
+  } finally {
+    clearTimeout(timerId);
+  }
+}
+
+  // Navigation requests: network-first with lie-fi timeout, falling back to cached app shell "/".
   if (request.mode === "navigate") {
     event.respondWith(
-      fetch(request)
-        .then((response) => {
+      fetchWithTimeout(request, 3500)
+        .then(async (response) => {
           if (response.ok) {
             const copy = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put("/", copy));
+            return response;
+          }
+          if (response.status >= 500) {
+            const cached = await caches.match("/");
+            if (cached) return cached;
           }
           return response;
         })
@@ -54,13 +71,18 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Static assets (JS/CSS/HTML/icons): network-first, falling back to cache when offline.
+  // Static assets (JS/CSS/HTML/icons): network-first with lie-fi timeout, falling back to cache.
   event.respondWith(
-    fetch(request)
-      .then((response) => {
+    fetchWithTimeout(request, 3500)
+      .then(async (response) => {
         if (response.ok) {
           const copy = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          return response;
+        }
+        if (response.status >= 500) {
+          const cached = await caches.match(request);
+          if (cached) return cached;
         }
         return response;
       })

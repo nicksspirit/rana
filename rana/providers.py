@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import io
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from PIL import Image
 from pydantic_ai import Agent, BinaryContent, ModelRetry, PromptedOutput, UsageLimits
 
 from rana.config import Settings
@@ -53,12 +55,15 @@ def _parse_json_reply(text: str) -> dict[str, Any]:
     """Parse JSON from a model reply that may include markdown fences or prose."""
     body = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", (text or "").strip())
     try:
-        return json.loads(body)
+        parsed = json.loads(body)
     except json.JSONDecodeError:
         start, end = body.find("{"), body.rfind("}")
         if start == -1 or end <= start:
             raise
-        return json.loads(body[start : end + 1])
+        parsed = json.loads(body[start : end + 1])
+    if not isinstance(parsed, dict):
+        raise ValueError("Expected JSON object")
+    return parsed
 
 
 def _strict_schema_for_mistral() -> dict[str, Any]:
@@ -80,6 +85,7 @@ class OcriaNanoProvider:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._parser: Any = None
+        self._highlight_parser: Any = None
 
     def _get_parser(self) -> Any:
         with self._lock:
@@ -88,6 +94,19 @@ class OcriaNanoProvider:
 
                 self._parser = LiteParse(ocr_backend="ocria-nano", output_format="text", quiet=True)
             return self._parser
+
+    def _get_highlight_parser(self) -> Any:
+        with self._lock:
+            if self._highlight_parser is None:
+                from liteparse import LiteParse
+
+                self._highlight_parser = LiteParse(
+                    ocr_backend="ocria-nano",
+                    output_format="json",
+                    emit_word_boxes=True,
+                    quiet=True,
+                )
+            return self._highlight_parser
 
     def status(self) -> tuple[bool, str]:
         return True, "local CPU, offline"
@@ -98,6 +117,46 @@ class OcriaNanoProvider:
             result = parser.parse(image_bytes)
         raw_text = (result.text or "").strip()
         return parse_receipt_text(raw_text)
+
+    def extract_highlights(self, image_bytes: bytes) -> tuple[int, int, list[dict[str, Any]]]:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            img_w, img_h = img.size
+
+        parser = self._get_highlight_parser()
+        with self._lock:
+            result = parser.parse(image_bytes)
+
+        if not result.pages:
+            return img_w, img_h, []
+
+        page = result.pages[0]
+        page_w = float(page.width or 0)
+        page_h = float(page.height or 0)
+        if page_w <= 0 or page_h <= 0:
+            return img_w, img_h, []
+
+        boxes: list[dict[str, Any]] = []
+        for item in page.text_items or []:
+            text = (getattr(item, "text", None) or "").strip()
+            if not text:
+                continue
+            x = max(0.0, min(1.0, float(item.x) / page_w))
+            y = max(0.0, min(1.0, float(item.y) / page_h))
+            w = max(0.0, min(1.0 - x, float(item.width) / page_w))
+            h = max(0.0, min(1.0 - y, float(item.height) / page_h))
+            conf_raw = getattr(item, "confidence", None)
+            conf = round(float(conf_raw), 4) if conf_raw is not None else None
+            boxes.append(
+                {
+                    "x": round(x, 6),
+                    "y": round(y, 6),
+                    "w": round(w, 6),
+                    "h": round(h, 6),
+                    "text": text,
+                    "confidence": conf,
+                }
+            )
+        return img_w, img_h, boxes
 
 
 def build_receipt_agent(
@@ -165,6 +224,7 @@ class PydanticAIVisionProvider:
         result = agent.run_sync(
             [_VISION_PROMPT, BinaryContent(data=image_bytes, media_type=mime_type)],
             usage_limits=UsageLimits(request_limit=4),
+            model_settings={"timeout": timeout_s},
         )
         return result.output
 
@@ -193,12 +253,17 @@ class OllamaCloudProvider:
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=timeout_s,
         )
-        response = client.chat(
-            model=self.model,
-            messages=[{"role": "user", "content": _VISION_PROMPT, "images": [image_bytes]}],
-            format=ReceiptExtraction.model_json_schema(),
-            options={"temperature": 0},
-        )
+        try:
+            response = client.chat(
+                model=self.model,
+                messages=[{"role": "user", "content": _VISION_PROMPT, "images": [image_bytes]}],
+                format=ReceiptExtraction.model_json_schema(),
+                options={"temperature": 0},
+            )
+        finally:
+            inner = getattr(client, "_client", None)
+            if inner is not None and hasattr(inner, "close"):
+                inner.close()
         raw_reply = response.message.content or ""
         data = normalize_extraction_dict(_parse_json_reply(raw_reply))
         return ReceiptExtraction.model_validate(data)
@@ -224,20 +289,20 @@ class MistralOcrProvider:
         from mistralai.client import Mistral
 
         b64 = base64.b64encode(image_bytes).decode("ascii")
-        client = Mistral(api_key=api_key)
-        response = client.ocr.process(
-            model=self.model,
-            document={"type": "image_url", "image_url": f"data:{mime_type};base64,{b64}"},
-            document_annotation_format={
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "receipt",
-                    "schema": _strict_schema_for_mistral(),
-                    "strict": True,
+        with Mistral(api_key=api_key) as client:
+            response = client.ocr.process(
+                model=self.model,
+                document={"type": "image_url", "image_url": f"data:{mime_type};base64,{b64}"},
+                document_annotation_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "receipt",
+                        "schema": _strict_schema_for_mistral(),
+                        "strict": True,
+                    },
                 },
-            },
-            timeout_ms=max(1000, int(timeout_s * 1000)),
-        )
+                timeout_ms=max(1000, int(timeout_s * 1000)),
+            )
         raw_text = "\n\n".join(getattr(p, "markdown", "") or "" for p in (response.pages or []))
         if not response.document_annotation:
             raise ProviderError("Mistral OCR returned empty document_annotation.")

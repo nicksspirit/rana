@@ -1,7 +1,30 @@
 import { OfflineCaptureQueue } from "./queue.js";
+import { autoCropReceipt } from "./autocrop.js";
 
 const RECEIPTS_CACHE_KEY = "rana:receipts-cache";
 const PROVIDER_PREF_KEY = "rana:provider-pref";
+const AUTOCROP_PREF_KEY = "rana:autocrop-pref";
+
+const HIGHLIGHT_KINDS = [
+  { kind: "merchant", label: "Merchant", color: "#1d4ed8" },
+  { kind: "address", label: "Address", color: "#0f766e" },
+  { kind: "date", label: "Date", color: "#475569" },
+  { kind: "item", label: "Item", color: "#15803d" },
+  { kind: "tax", label: "Tax", color: "#b45309" },
+  { kind: "total", label: "Total", color: "#b91c1c" },
+  { kind: "text", label: "Text", color: "rgba(71, 85, 105, 0.35)" },
+];
+
+const KIND_LABELS = Object.fromEntries(HIGHLIGHT_KINDS.map((k) => [k.kind, k.label]));
+
+const ICONS = {
+  camera: `<svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>`,
+  image: `<svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>`,
+  refresh: `<svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>`,
+  scan: `<svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><rect x="7" y="7" width="10" height="10" rx="1"/></svg>`,
+};
+
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 
 const state = {
   receipts: [],
@@ -11,11 +34,17 @@ const state = {
   deferredInstallPrompt: null,
 };
 
+let detailRenderSeq = 0;
+let detailActionBusy = false;
+
+const highlightsCache = new Map();
+
 const els = {
   networkPill: document.getElementById("network-pill"),
   networkLabel: document.getElementById("network-label"),
   installBtn: document.getElementById("install-btn"),
   providerSelect: document.getElementById("provider-select"),
+  autocropToggle: document.getElementById("autocrop-toggle"),
   toastBanner: document.getElementById("toast-banner"),
   captureDropzone: document.getElementById("capture-dropzone"),
   snapBtn: document.getElementById("snap-btn"),
@@ -30,7 +59,7 @@ const els = {
   receiptsCount: document.getElementById("receipts-count"),
   receiptsList: document.getElementById("receipts-list"),
   receiptsEmpty: document.getElementById("receipts-empty"),
-  filterPills: Array.from(document.querySelectorAll(".filter-pills .pill")),
+  filterTabs: Array.from(document.querySelectorAll(".filter-tabs .filter-tab")),
   detailModal: document.getElementById("detail-modal"),
   detailTitle: document.getElementById("detail-title"),
   detailStatusBadge: document.getElementById("detail-status-badge"),
@@ -70,6 +99,31 @@ function statusLabel(status) {
   return status || "Unknown";
 }
 
+function isAutoCropEnabled() {
+  return els.autocropToggle ? Boolean(els.autocropToggle.checked) : true;
+}
+
+function loadAutoCropPref() {
+  if (!els.autocropToggle) return;
+  try {
+    const saved = localStorage.getItem(AUTOCROP_PREF_KEY);
+    if (saved !== null) {
+      els.autocropToggle.checked = saved === "true";
+    }
+  } catch {
+    // Ignore storage access errors.
+  }
+}
+
+function clearHighlightsForReceipt(receiptId) {
+  const prefix = `${receiptId}:`;
+  for (const key of Array.from(highlightsCache.keys())) {
+    if (key.startsWith(prefix)) {
+      highlightsCache.delete(key);
+    }
+  }
+}
+
 let toastTimer = null;
 function showToast(message, tone = "ok") {
   if (!els.toastBanner) return;
@@ -84,7 +138,7 @@ function showToast(message, tone = "ok") {
 
 function updateNetworkStatus() {
   const online = navigator.onLine;
-  els.networkPill.className = `status-pill ${online ? "status-online" : "status-offline"}`;
+  els.networkPill.className = `status-tag ${online ? "status-online" : "status-offline"}`;
   els.networkLabel.textContent = online ? "Online" : "Offline";
 }
 
@@ -100,7 +154,7 @@ const queue = new OfflineCaptureQueue({
     if (receipt.duplicate) {
       showToast(`Already captured: ${label} (#${receipt.id})`, "warn");
     } else if (receipt.status === "unreadable") {
-      showToast(`Uploaded ${label}, but image was unreadable — tap to retake`, "warn");
+      showToast(`Uploaded ${label}, but image was unreadable. Open to retake`, "warn");
     } else {
       showToast(`Synced ${label} (${statusLabel(receipt.status)})`, "ok");
     }
@@ -116,24 +170,47 @@ async function handleFiles(fileList) {
   if (!files.length) return;
 
   const provider = els.providerSelect.value || null;
+  const cropEnabled = isAutoCropEnabled();
+
   for (const file of files) {
-    if (!isLikelySupportedImage(file)) {
+    if (file.size > MAX_UPLOAD_BYTES) {
+      showToast(`${file.name || "File"} exceeds 25 MB limit`, "err");
+      continue;
+    }
+
+    const supported = isLikelySupportedImage(file);
+    if (!supported) {
       showToast(
-        `${file.name || "File"} is not a JPG or PNG image — queuing for server check.`,
+        `${file.name || "File"} is not a JPG or PNG image. Queuing for server check`,
         "warn"
       );
     }
-    const item = await queue.enqueue(file, {
-      filename: file.name || "receipt.jpg",
-      mimeType: file.type || "image/jpeg",
-      provider,
-    });
-    showToast(
-      navigator.onLine
-        ? `Queued ${item.filename} — syncing...`
-        : `Saved ${item.filename} offline — will sync when online`,
-      navigator.onLine ? "ok" : "warn"
-    );
+
+    let croppedBlob = null;
+    if (supported && cropEnabled) {
+      const cropRes = await autoCropReceipt(file, { enabled: true });
+      if (cropRes.didCrop && cropRes.croppedBlob) {
+        croppedBlob = cropRes.croppedBlob;
+      }
+    }
+
+    try {
+      const item = await queue.enqueue(file, {
+        filename: file.name || "receipt.jpg",
+        mimeType: file.type || "image/jpeg",
+        provider,
+        croppedBlob,
+      });
+      const cropSuffix = croppedBlob ? " (auto-cropped)" : "";
+      showToast(
+        navigator.onLine
+          ? `Queued ${item.filename}${cropSuffix} — syncing`
+          : `Saved ${item.filename}${cropSuffix} offline`,
+        navigator.onLine ? "ok" : "warn"
+      );
+    } catch (err) {
+      showToast(`Could not queue ${file.name || "photo"}: ${err?.message || "Storage error"}`, "err");
+    }
   }
 
   if (navigator.onLine) {
@@ -147,7 +224,7 @@ function renderQueue(items) {
     if (counts[item.status] !== undefined) counts[item.status] += 1;
   }
 
-  const badges = [
+  const tags = [
     ["Pending", counts.pending, "pending"],
     ["Uploading", counts.uploading, "uploading"],
     ["Retrying", counts.retrying, "retrying"],
@@ -157,10 +234,10 @@ function renderQueue(items) {
     .filter(([, count]) => count > 0)
     .map(
       ([label, count, cls]) =>
-        `<span class="badge badge-${cls}">${escapeHtml(label)}: ${count}</span>`
+        `<span class="tag tag-${cls}">${escapeHtml(label)} <span class="mono">${count}</span></span>`
     );
 
-  els.queueSummary.innerHTML = badges.join("");
+  els.queueSummary.innerHTML = tags.join("");
   els.queueEmpty.hidden = items.length > 0;
 
   els.queueList.innerHTML = items
@@ -173,13 +250,15 @@ function renderQueue(items) {
         ? `<div class="queue-item-error">${escapeHtml(item.lastError)}</div>`
         : "";
       const dupTag = item.duplicate ? " · duplicate" : "";
+      const cropTag = item.croppedBlob ? " · cropped" : "";
       return `
         <li class="queue-item" data-id="${escapeHtml(item.id)}">
           <div class="queue-item-meta">
             <div class="queue-item-title">${escapeHtml(item.filename)}</div>
             <div class="queue-item-sub">
-              <span class="badge badge-${escapeHtml(item.status)}">${escapeHtml(item.status)}</span>
-              · ${escapeHtml(formatBytes(item.sizeBytes))} · #${escapeHtml(shortHash)}${dupTag}
+              <span class="tag tag-${escapeHtml(item.status)}">${escapeHtml(item.status)}</span>
+              <span class="mono">${escapeHtml(formatBytes(item.sizeBytes))}</span>
+              <span class="mono">#${escapeHtml(shortHash)}</span>${cropTag}${dupTag}
             </div>
             ${errorHtml}
           </div>
@@ -237,7 +316,7 @@ function renderReceipts() {
       ? state.receipts
       : state.receipts.filter((r) => r.status === state.filter);
 
-  els.receiptsCount.textContent = `${filtered.length} shown`;
+  els.receiptsCount.textContent = `${filtered.length} receipt${filtered.length === 1 ? "" : "s"}`;
   els.receiptsEmpty.hidden = filtered.length > 0;
 
   els.receiptsList.innerHTML = filtered
@@ -246,25 +325,31 @@ function renderReceipts() {
       const dateStr = r.receipt_date || r.created_at?.slice(0, 10) || "No date";
       const itemCount = Array.isArray(r.line_items) ? r.line_items.length : 0;
       const retakeCue =
-        r.status === "unreadable" ? `<span class="retake-cue">· Retake needed</span>` : "";
+        r.status === "unreadable" ? `<span class="retake-cue">Retake needed</span>` : "";
 
       return `
-        <button class="receipt-card" type="button" data-receipt-id="${r.id}">
-          <div class="receipt-card-top">
-            <span class="receipt-merchant">${escapeHtml(merchant)}</span>
-            <span class="receipt-total">${escapeHtml(formatMoney(r.total))}</span>
+        <button class="ledger-row" type="button" data-receipt-id="${r.id}">
+          <div class="ledger-row-top">
+            <span class="ledger-merchant">${escapeHtml(merchant)}</span>
+            <span class="ledger-total">${escapeHtml(formatMoney(r.total))}</span>
           </div>
-          <div class="receipt-card-meta">
-            <span class="badge badge-${escapeHtml(r.status)}">${escapeHtml(statusLabel(r.status))}</span>
-            <span>${escapeHtml(dateStr)}</span>
-            <span>· ${itemCount} item${itemCount === 1 ? "" : "s"}</span>
-            <span class="badge">${escapeHtml(r.provider)}</span>
+          <div class="ledger-row-meta">
+            <span class="tag tag-${escapeHtml(r.status)}">${escapeHtml(statusLabel(r.status))}</span>
+            <span class="mono">${escapeHtml(dateStr)}</span>
+            <span class="mono">${itemCount} item${itemCount === 1 ? "" : "s"}</span>
+            <span class="tag">${escapeHtml(r.provider)}</span>
             ${retakeCue}
           </div>
         </button>
       `;
     })
     .join("");
+}
+
+function getConfiguredProviders() {
+  const configured = state.providers.filter((p) => p.configured || p.is_default);
+  if (configured.length) return configured;
+  return [{ name: "ocria-nano", kind: "local", configured: true, is_default: true }];
 }
 
 async function loadProviders() {
@@ -275,27 +360,103 @@ async function loadProviders() {
     state.providers = Array.isArray(data.providers) ? data.providers : [];
 
     const savedPref = localStorage.getItem(PROVIDER_PREF_KEY);
-    const configured = state.providers.filter((p) => p.configured || p.is_default);
-    if (configured.length) {
-      els.providerSelect.innerHTML = configured
-        .map((p) => {
-          const suffix = p.is_default ? " (default)" : ` (${p.kind})`;
-          return `<option value="${escapeHtml(p.name)}">${escapeHtml(p.name + suffix)}</option>`;
-        })
-        .join("");
-      if (savedPref && configured.some((p) => p.name === savedPref)) {
-        els.providerSelect.value = savedPref;
-      }
+    const configured = getConfiguredProviders();
+    els.providerSelect.innerHTML = configured
+      .map((p) => {
+        const suffix = p.is_default ? " (default)" : ` (${p.kind})`;
+        return `<option value="${escapeHtml(p.name)}">${escapeHtml(p.name + suffix)}</option>`;
+      })
+      .join("");
+    if (savedPref && configured.some((p) => p.name === savedPref)) {
+      els.providerSelect.value = savedPref;
     }
   } catch {
     // Offline: keep default option.
   }
 }
 
+function buildReprocessOptionsHtml(receipt) {
+  const providers = getConfiguredProviders();
+  const preferredName = els.providerSelect?.value || receipt?.provider;
+  const preferred =
+    providers.find((p) => p.name === preferredName)?.name ||
+    providers.find((p) => p.name === "ocria-nano")?.name ||
+    providers.find((p) => p.is_default)?.name ||
+    providers[0]?.name ||
+    "ocria-nano";
+
+  return providers
+    .map((p) => {
+      const selected = p.name === preferred ? " selected" : "";
+      return `<option value="${escapeHtml(p.name)}"${selected}>${escapeHtml(p.name)}</option>`;
+    })
+    .join("");
+}
+
+function renderHighlightsOverlay(layerEl, legendEl, inspectorEl, data) {
+  const boxes = Array.isArray(data?.boxes) ? data.boxes : [];
+  if (!boxes.length) {
+    layerEl.innerHTML = "";
+    layerEl.hidden = false;
+    legendEl.hidden = true;
+    inspectorEl.hidden = false;
+    inspectorEl.innerHTML = `<span>No OCR bounding boxes returned for this receipt</span>`;
+    return;
+  }
+
+  layerEl.innerHTML = boxes
+    .map((box, idx) => {
+      const left = Math.max(0, Math.min(100, (Number(box.x) || 0) * 100));
+      const top = Math.max(0, Math.min(100, (Number(box.y) || 0) * 100));
+      const width = Math.max(0.5, Math.min(100 - left, (Number(box.w) || 0) * 100));
+      const height = Math.max(0.5, Math.min(100 - top, (Number(box.h) || 0) * 100));
+      const kind = box.kind || "text";
+      const label = `${KIND_LABELS[kind] || kind}: ${box.text || ""}`;
+      return `<button type="button" class="hl-box" data-kind="${escapeHtml(kind)}" data-box-index="${idx}" style="left:${left.toFixed(3)}%;top:${top.toFixed(3)}%;width:${width.toFixed(3)}%;height:${height.toFixed(3)}%" aria-label="${escapeHtml(label)}"></button>`;
+    })
+    .join("");
+
+  const presentKinds = new Set(boxes.map((b) => b.kind || "text"));
+  legendEl.innerHTML = HIGHLIGHT_KINDS.filter((k) => presentKinds.has(k.kind))
+    .map(
+      (k) =>
+        `<span class="hl-legend-item"><span class="hl-swatch" style="background-color:${k.color}"></span>${escapeHtml(k.label)}</span>`
+    )
+    .join("");
+
+  layerEl.hidden = false;
+  legendEl.hidden = false;
+  inspectorEl.hidden = false;
+  inspectorEl.innerHTML = `<span>${boxes.length} box${boxes.length === 1 ? "" : "es"} detected. Select a box to inspect OCR text</span>`;
+
+  layerEl.onclick = (e) => {
+    const btn = e.target.closest(".hl-box");
+    if (!btn) return;
+    const idx = Number(btn.dataset.boxIndex);
+    const box = boxes[idx];
+    if (!box) return;
+    for (const other of layerEl.querySelectorAll(".hl-box.selected")) {
+      other.classList.remove("selected");
+    }
+    btn.classList.add("selected");
+    const kindLabel = KIND_LABELS[box.kind] || box.kind || "Text";
+    const confText =
+      typeof box.confidence === "number" && !Number.isNaN(box.confidence)
+        ? `${Math.round(box.confidence <= 1 ? box.confidence * 100 : box.confidence)}%`
+        : "—";
+    inspectorEl.innerHTML = `
+      <span class="tag">${escapeHtml(kindLabel)}</span>
+      <span class="mono">${escapeHtml(confText)}</span>
+      <span class="hl-inspector-text">"${escapeHtml(box.text || "")}"</span>
+    `;
+  };
+}
+
 function renderReceiptDetail(receipt) {
+  detailRenderSeq += 1;
   state.activeReceiptId = receipt.id;
   els.detailTitle.textContent = receipt.merchant || `Receipt #${receipt.id}`;
-  els.detailStatusBadge.className = `badge badge-${receipt.status}`;
+  els.detailStatusBadge.className = `tag tag-${receipt.status}`;
   els.detailStatusBadge.textContent = statusLabel(receipt.status);
 
   const banners = [];
@@ -304,10 +465,6 @@ function renderReceiptDetail(receipt) {
       <div class="alert-banner alert-err">
         <strong>Unreadable receipt:</strong>
         ${escapeHtml(receipt.unreadable_reason || "OCR could not read enough text from this photo.")}
-        <div class="alert-actions">
-          <button class="btn btn-primary btn-sm" type="button" id="detail-retake-camera-btn">Retake with Camera</button>
-          <button class="btn btn-secondary btn-sm" type="button" id="detail-retake-file-btn">Replace Photo</button>
-        </div>
       </div>
     `);
   } else if (receipt.status === "partial") {
@@ -323,32 +480,25 @@ function renderReceiptDetail(receipt) {
       </div>
     `);
   }
+  if (receipt.enrichment_error) {
+    banners.push(`
+      <div class="alert-banner alert-warn">
+        <strong>Provider note:</strong>
+        ${escapeHtml(receipt.enrichment_error)}
+      </div>
+    `);
+  }
 
   const providerLabel = receipt.fallback_from
     ? `${receipt.provider} (fallback from ${receipt.fallback_from})`
     : receipt.provider;
-
-  const cloudProviders = state.providers.filter((p) => p.kind !== "local" && p.configured);
-  const enrichHtml = cloudProviders.length
-    ? `
-      <div class="enrich-bar">
-        <label for="enrich-provider-select" class="muted" style="margin:0">Enrich with:</label>
-        <select id="enrich-provider-select" class="provider-select">
-          ${cloudProviders
-            .map((p) => `<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)}</option>`)
-            .join("")}
-        </select>
-        <button class="btn btn-secondary btn-sm" type="button" id="detail-enrich-btn">Enrich</button>
-      </div>
-    `
-    : "";
 
   const items = Array.isArray(receipt.line_items) ? receipt.line_items : [];
   const multiChunk = (receipt.chunks_total || 1) > 1;
   const itemsHtml = items.length
     ? `
       <div>
-        <h3 style="margin:0 0 8px;font-size:0.95rem">Line Items (${items.length})</h3>
+        <h3 class="items-section-title">Line items <span class="mono-meta">(${items.length})</span></h3>
         <table class="items-table">
           <thead>
             <tr>
@@ -364,13 +514,13 @@ function renderReceiptDetail(receipt) {
                   it.quantity !== null && it.quantity !== undefined
                     ? `${it.quantity}${it.unit ? ` ${it.unit}` : ""}`
                     : "—";
-                const chunkBadge = multiChunk
-                  ? ` <span class="badge">C${(it.chunk_index ?? 0) + 1}</span>`
+                const chunkTag = multiChunk
+                  ? ` <span class="tag mono">C${(it.chunk_index ?? 0) + 1}</span>`
                   : "";
                 return `
                   <tr>
-                    <td>${escapeHtml(it.name)}${chunkBadge}</td>
-                    <td>${escapeHtml(qtyText)}</td>
+                    <td>${escapeHtml(it.name)}${chunkTag}</td>
+                    <td class="mono">${escapeHtml(qtyText)}</td>
                     <td class="num">${escapeHtml(formatMoney(it.price))}</td>
                   </tr>
                 `;
@@ -380,24 +530,27 @@ function renderReceiptDetail(receipt) {
         </table>
       </div>
     `
-    : `<p class="muted">No line items extracted.</p>`;
+    : `<p class="empty-inline">No line items extracted</p>`;
 
   const chunksHtml =
     multiChunk && Array.isArray(receipt.chunks) && receipt.chunks.length
       ? `
         <details class="collapsible">
-          <summary>Chunk Details (${receipt.chunks_succeeded}/${receipt.chunks_total} OK)</summary>
-          <ul class="queue-list" style="margin-top:10px">
+          <summary>Chunk details (${receipt.chunks_succeeded}/${receipt.chunks_total} OK)</summary>
+          <ul class="queue-list">
             ${receipt.chunks
               .map(
                 (ch) => `
               <li class="queue-item">
                 <div class="queue-item-meta">
                   <div class="queue-item-title">
-                    Chunk ${ch.chunk_index + 1} (y: ${ch.y_start}–${ch.y_end})
-                    <span class="badge badge-${ch.status === "ok" ? "ok" : "failed"}">${escapeHtml(ch.status)}</span>
+                    Chunk ${ch.chunk_index + 1} <span class="mono">(y: ${ch.y_start}–${ch.y_end})</span>
+                    <span class="tag tag-${ch.status === "ok" ? "ok" : "failed"}">${escapeHtml(ch.status)}</span>
                   </div>
-                  <div class="queue-item-sub">${ch.item_count} items · Total: ${escapeHtml(formatMoney(ch.extracted_total))}</div>
+                  <div class="queue-item-sub">
+                    <span class="mono">${ch.item_count} items</span>
+                    <span class="mono">Total ${escapeHtml(formatMoney(ch.extracted_total))}</span>
+                  </div>
                   ${ch.error ? `<div class="queue-item-error">${escapeHtml(ch.error)}</div>` : ""}
                 </div>
               </li>
@@ -411,7 +564,7 @@ function renderReceiptDetail(receipt) {
 
   const rawTextHtml = `
     <details class="collapsible">
-      <summary>Raw OCR Text</summary>
+      <summary>Raw OCR text</summary>
       <pre class="raw-text">${escapeHtml(receipt.raw_text || "(empty)")}</pre>
     </details>
   `;
@@ -421,32 +574,79 @@ function renderReceiptDetail(receipt) {
 
   els.detailBody.innerHTML = `
     ${banners.join("")}
-    <div class="detail-image-wrap">
-      <img class="detail-image" src="${escapeHtml(imgUrl)}" alt="Receipt #${receipt.id}">
+    <div class="detail-actions-bar" aria-label="Receipt actions">
+      <div class="detail-actions-group">
+        <button class="btn btn-secondary btn-sm" type="button" id="detail-retake-camera-btn">
+          ${ICONS.camera}
+          <span>Retake photo</span>
+        </button>
+        <button class="btn btn-secondary btn-sm" type="button" id="detail-retake-file-btn">
+          ${ICONS.image}
+          <span>Replace file</span>
+        </button>
+      </div>
+      <div class="detail-actions-group">
+        <label class="sr-only" for="reprocess-provider-select">Reprocess provider</label>
+        <select id="reprocess-provider-select" class="select-control" aria-label="Reprocess provider">
+          ${buildReprocessOptionsHtml(receipt)}
+        </select>
+        <button class="btn btn-primary btn-sm" type="button" id="detail-reprocess-btn">
+          ${ICONS.refresh}
+          <span>Reprocess</span>
+        </button>
+      </div>
     </div>
-    <div class="fields-grid">
-      <div class="field-box"><div class="field-label">Merchant</div><div class="field-value">${escapeHtml(receipt.merchant || "—")}</div></div>
-      <div class="field-box"><div class="field-label">Date</div><div class="field-value">${escapeHtml(receipt.receipt_date || "—")}</div></div>
-      <div class="field-box"><div class="field-label">Address</div><div class="field-value">${escapeHtml(receipt.address || "—")}</div></div>
-      <div class="field-box"><div class="field-label">Card Last 4</div><div class="field-value">${escapeHtml(receipt.card_last4 ? `•••• ${receipt.card_last4}` : "—")}</div></div>
-      <div class="field-box"><div class="field-label">Subtotal</div><div class="field-value">${escapeHtml(formatMoney(receipt.subtotal))}</div></div>
-      <div class="field-box"><div class="field-label">Tax</div><div class="field-value">${escapeHtml(formatMoney(receipt.tax))}</div></div>
-      <div class="field-box"><div class="field-label">Fees</div><div class="field-value">${escapeHtml(formatMoney(receipt.fees))}</div></div>
-      <div class="field-box"><div class="field-label">Total</div><div class="field-value">${escapeHtml(formatMoney(receipt.total))}</div></div>
-      <div class="field-box"><div class="field-label">Provider</div><div class="field-value">${escapeHtml(providerLabel)}</div></div>
-      <div class="field-box"><div class="field-label">Image</div><div class="field-value">${escapeHtml(formatBytes(receipt.image_size_bytes))} · #${escapeHtml((receipt.image_sha256 || "").slice(0, 8))}</div></div>
+
+    <div class="detail-grid">
+      <div class="photo-panel">
+        <div class="photo-panel-bar">
+          <span class="subsection-title">Receipt photo</span>
+          <button class="btn btn-secondary btn-sm" type="button" id="detail-highlights-btn" aria-pressed="false">
+            ${ICONS.scan}
+            <span id="detail-highlights-label">Show scan highlights</span>
+          </button>
+        </div>
+        <div class="photo-stage">
+          <div class="photo-overlay-wrap">
+            <img class="detail-image" src="${escapeHtml(imgUrl)}" alt="Receipt #${receipt.id}">
+            <div class="hl-layer" id="detail-hl-layer" hidden></div>
+          </div>
+        </div>
+        <div class="hl-legend" id="detail-hl-legend" hidden></div>
+        <div class="hl-inspector" id="detail-hl-inspector" hidden></div>
+      </div>
+
+      <div class="ledger-panel">
+        <div class="fields-grid">
+          <div class="field-box"><div class="field-label">Merchant</div><div class="field-value">${escapeHtml(receipt.merchant || "—")}</div></div>
+          <div class="field-box"><div class="field-label">Date</div><div class="field-value mono">${escapeHtml(receipt.receipt_date || "—")}</div></div>
+          <div class="field-box"><div class="field-label">Address</div><div class="field-value">${escapeHtml(receipt.address || "—")}</div></div>
+          <div class="field-box"><div class="field-label">Card last 4</div><div class="field-value mono">${escapeHtml(receipt.card_last4 ? `•••• ${receipt.card_last4}` : "—")}</div></div>
+          <div class="field-box"><div class="field-label">Subtotal</div><div class="field-value mono">${escapeHtml(formatMoney(receipt.subtotal))}</div></div>
+          <div class="field-box"><div class="field-label">Tax</div><div class="field-value mono">${escapeHtml(formatMoney(receipt.tax))}</div></div>
+          <div class="field-box"><div class="field-label">Fees</div><div class="field-value mono">${escapeHtml(formatMoney(receipt.fees))}</div></div>
+          <div class="field-box field-box-total"><div class="field-label">Total</div><div class="field-value mono">${escapeHtml(formatMoney(receipt.total))}</div></div>
+          <div class="field-box"><div class="field-label">Provider</div><div class="field-value">${escapeHtml(providerLabel)}</div></div>
+          <div class="field-box"><div class="field-label">Image</div><div class="field-value mono">${escapeHtml(formatBytes(receipt.image_size_bytes))} · #${escapeHtml((receipt.image_sha256 || "").slice(0, 8))}</div></div>
+        </div>
+        <div class="perforation" aria-hidden="true"></div>
+        ${itemsHtml}
+        ${chunksHtml}
+        ${rawTextHtml}
+      </div>
     </div>
-    ${enrichHtml}
-    ${itemsHtml}
-    ${chunksHtml}
-    ${rawTextHtml}
   `;
 
   els.detailModal.hidden = false;
 
   const retakeCamBtn = document.getElementById("detail-retake-camera-btn");
   const retakeFileBtn = document.getElementById("detail-retake-file-btn");
-  const enrichBtn = document.getElementById("detail-enrich-btn");
+  const reprocessBtn = document.getElementById("detail-reprocess-btn");
+  const highlightsBtn = document.getElementById("detail-highlights-btn");
+  const highlightsLabel = document.getElementById("detail-highlights-label");
+  const hlLayer = document.getElementById("detail-hl-layer");
+  const hlLegend = document.getElementById("detail-hl-legend");
+  const hlInspector = document.getElementById("detail-hl-inspector");
 
   if (retakeCamBtn) {
     retakeCamBtn.addEventListener("click", () => {
@@ -460,15 +660,25 @@ function renderReceiptDetail(receipt) {
       els.retakeFileInput.click();
     });
   }
-  if (enrichBtn) {
-    enrichBtn.addEventListener("click", async () => {
-      const sel = document.getElementById("enrich-provider-select");
-      const target = sel ? sel.value : "";
-      enrichBtn.disabled = true;
-      enrichBtn.textContent = "Enriching...";
+  if (reprocessBtn) {
+    reprocessBtn.addEventListener("click", async () => {
+      if (detailActionBusy) return;
+      if (!navigator.onLine) {
+        showToast("You are offline. Reprocess requires a connection", "err");
+        return;
+      }
+      const sel = document.getElementById("reprocess-provider-select");
+      const target = sel ? sel.value : "ocria-nano";
+      const receiptId = receipt.id;
+      const seq = detailRenderSeq;
+      detailActionBusy = true;
+      reprocessBtn.disabled = true;
+      if (retakeCamBtn) retakeCamBtn.disabled = true;
+      if (retakeFileBtn) retakeFileBtn.disabled = true;
+      reprocessBtn.querySelector("span").textContent = "Reprocessing...";
       try {
         const res = await fetch(
-          `/api/receipts/${receipt.id}/enrich?provider=${encodeURIComponent(target)}`,
+          `/api/receipts/${receiptId}/reprocess?provider=${encodeURIComponent(target)}`,
           { method: "POST" }
         );
         if (!res.ok) {
@@ -476,13 +686,82 @@ function renderReceiptDetail(receipt) {
           throw new Error(errBody?.detail || `HTTP ${res.status}`);
         }
         const updated = await res.json();
-        showToast(`Enriched receipt #${updated.id} with ${updated.provider}`, "ok");
-        renderReceiptDetail(updated);
+        clearHighlightsForReceipt(receiptId);
         void refreshReceipts();
+        if (state.activeReceiptId !== receiptId || detailRenderSeq !== seq) return;
+        if (updated.fallback_from) {
+          showToast(
+            `Reprocessed #${updated.id} with fallback ${updated.provider} (${updated.enrichment_error || `${updated.fallback_from} failed`})`,
+            "warn"
+          );
+        } else {
+          showToast(`Reprocessed receipt #${updated.id} with ${updated.provider}`, "ok");
+        }
+        detailActionBusy = false;
+        renderReceiptDetail(updated);
       } catch (err) {
-        showToast(`Enrich failed: ${err.message}`, "err");
-        enrichBtn.disabled = false;
-        enrichBtn.textContent = "Enrich";
+        showToast(`Reprocess failed: ${err.message}`, "err");
+      } finally {
+        detailActionBusy = false;
+        if (state.activeReceiptId === receiptId && detailRenderSeq === seq) {
+          reprocessBtn.disabled = false;
+          if (retakeCamBtn) retakeCamBtn.disabled = false;
+          if (retakeFileBtn) retakeFileBtn.disabled = false;
+          reprocessBtn.querySelector("span").textContent = "Reprocess";
+        }
+      }
+    });
+  }
+  if (highlightsBtn && hlLayer && hlLegend && hlInspector) {
+    highlightsBtn.addEventListener("click", async () => {
+      const currentlyOn = highlightsBtn.getAttribute("aria-pressed") === "true";
+      if (currentlyOn) {
+        highlightsBtn.setAttribute("aria-pressed", "false");
+        highlightsLabel.textContent = "Show scan highlights";
+        hlLayer.hidden = true;
+        hlLegend.hidden = true;
+        hlInspector.hidden = true;
+        return;
+      }
+
+      const cacheKey = `${receipt.id}:${receipt.updated_at || ""}`;
+      if (highlightsCache.has(cacheKey)) {
+        highlightsBtn.setAttribute("aria-pressed", "true");
+        highlightsLabel.textContent = "Hide scan highlights";
+        renderHighlightsOverlay(hlLayer, hlLegend, hlInspector, highlightsCache.get(cacheKey));
+        return;
+      }
+
+      if (!navigator.onLine) {
+        showToast("You are offline. Scan highlights require a connection", "err");
+        return;
+      }
+
+      const seq = detailRenderSeq;
+      highlightsBtn.disabled = true;
+      highlightsLabel.textContent = "Scanning boxes...";
+      try {
+        const res = await fetch(`/api/receipts/${receipt.id}/highlights`);
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => null);
+          throw new Error(errBody?.detail || `HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        highlightsCache.set(cacheKey, data);
+        if (state.activeReceiptId !== receipt.id || detailRenderSeq !== seq) return;
+        highlightsBtn.setAttribute("aria-pressed", "true");
+        highlightsLabel.textContent = "Hide scan highlights";
+        renderHighlightsOverlay(hlLayer, hlLegend, hlInspector, data);
+      } catch (err) {
+        if (state.activeReceiptId === receipt.id && detailRenderSeq === seq) {
+          showToast(`Could not load scan highlights: ${err.message}`, "err");
+          highlightsBtn.setAttribute("aria-pressed", "false");
+          highlightsLabel.textContent = "Show scan highlights";
+        }
+      } finally {
+        if (state.activeReceiptId === receipt.id && detailRenderSeq === seq) {
+          highlightsBtn.disabled = false;
+        }
       }
     });
   }
@@ -492,13 +771,18 @@ async function openReceiptDetail(id) {
   const cached = state.receipts.find((r) => r.id === id);
   if (cached) {
     renderReceiptDetail(cached);
+  } else {
+    state.activeReceiptId = id;
+    detailRenderSeq += 1;
   }
+  const seq = detailRenderSeq;
   if (!navigator.onLine) return;
 
   try {
     const res = await fetch(`/api/receipts/${id}`);
     if (res.ok) {
       const fresh = await res.json();
+      if (state.activeReceiptId !== id || detailRenderSeq !== seq) return;
       renderReceiptDetail(fresh);
     }
   } catch {
@@ -507,37 +791,79 @@ async function openReceiptDetail(id) {
 }
 
 async function handleRetakeFile(file) {
-  if (!file || !state.activeReceiptId) return;
+  if (!file || !state.activeReceiptId || detailActionBusy) return;
   if (!navigator.onLine) {
-    showToast("You are offline — retake requires a connection to upload.", "err");
+    showToast("You are offline. Retake requires a connection to upload", "err");
     return;
   }
+
+  const receiptId = state.activeReceiptId;
+  const seq = detailRenderSeq;
+  detailActionBusy = true;
+  const retakeCamBtn = document.getElementById("detail-retake-camera-btn");
+  const retakeFileBtn = document.getElementById("detail-retake-file-btn");
+  const reprocessBtn = document.getElementById("detail-reprocess-btn");
+  if (retakeCamBtn) retakeCamBtn.disabled = true;
+  if (retakeFileBtn) retakeFileBtn.disabled = true;
+  if (reprocessBtn) reprocessBtn.disabled = true;
+
   const formData = new FormData();
   formData.append("file", file, file.name || "retake.jpg");
-  const provider = els.providerSelect.value;
-  const url = provider
-    ? `/api/receipts/${state.activeReceiptId}/retake?provider=${encodeURIComponent(provider)}`
-    : `/api/receipts/${state.activeReceiptId}/retake`;
 
   try {
-    showToast("Uploading retake...", "ok");
+    if (isLikelySupportedImage(file) && isAutoCropEnabled()) {
+      const cropRes = await autoCropReceipt(file, { enabled: true });
+      if (cropRes.didCrop && cropRes.croppedBlob) {
+        formData.append("cropped_file", cropRes.croppedBlob, "cropped.jpg");
+      }
+    }
+
+    const provider = els.providerSelect.value;
+    const url = provider
+      ? `/api/receipts/${receiptId}/retake?provider=${encodeURIComponent(provider)}`
+      : `/api/receipts/${receiptId}/retake`;
+
+    showToast("Uploading replacement photo...", "ok");
     const res = await fetch(url, { method: "POST", body: formData });
     if (!res.ok) {
       const errBody = await res.json().catch(() => null);
       throw new Error(errBody?.detail || `Retake failed (HTTP ${res.status})`);
     }
     const updated = await res.json();
-    showToast(`Updated receipt #${updated.id} (${statusLabel(updated.status)})`, "ok");
-    renderReceiptDetail(updated);
+    clearHighlightsForReceipt(receiptId);
     void refreshReceipts();
+    if (state.activeReceiptId !== receiptId || detailRenderSeq !== seq) return;
+    showToast(`Updated receipt #${updated.id} (${statusLabel(updated.status)})`, "ok");
+    detailActionBusy = false;
+    renderReceiptDetail(updated);
   } catch (err) {
     showToast(err.message, "err");
+  } finally {
+    detailActionBusy = false;
+    if (state.activeReceiptId === receiptId && detailRenderSeq === seq) {
+      if (retakeCamBtn) retakeCamBtn.disabled = false;
+      if (retakeFileBtn) retakeFileBtn.disabled = false;
+      if (reprocessBtn) reprocessBtn.disabled = false;
+    }
   }
+}
+
+function closeDetailModal() {
+  detailRenderSeq += 1;
+  detailActionBusy = false;
+  els.detailModal.hidden = true;
+  state.activeReceiptId = null;
 }
 
 function bindEvents() {
   window.addEventListener("online", updateNetworkStatus);
   window.addEventListener("offline", updateNetworkStatus);
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !els.detailModal.hidden) {
+      closeDetailModal();
+    }
+  });
 
   window.addEventListener("beforeinstallprompt", (event) => {
     event.preventDefault();
@@ -556,6 +882,16 @@ function bindEvents() {
   els.providerSelect.addEventListener("change", () => {
     localStorage.setItem(PROVIDER_PREF_KEY, els.providerSelect.value);
   });
+
+  if (els.autocropToggle) {
+    els.autocropToggle.addEventListener("change", () => {
+      try {
+        localStorage.setItem(AUTOCROP_PREF_KEY, String(els.autocropToggle.checked));
+      } catch {
+        // Ignore storage errors.
+      }
+    });
+  }
 
   els.snapBtn.addEventListener("click", () => {
     els.cameraInput.value = "";
@@ -585,7 +921,7 @@ function bindEvents() {
   els.syncNowBtn.addEventListener("click", async () => {
     const res = await queue.flush();
     if (res.stopped) {
-      showToast("Backend unreachable — queued items kept safely offline.", "warn");
+      showToast("Backend unreachable. Queued items kept offline", "warn");
     }
   });
   els.clearSyncedBtn.addEventListener("click", () => void queue.clearSynced());
@@ -598,33 +934,29 @@ function bindEvents() {
     if (action === "remove") void queue.removeItem(id);
   });
 
-  for (const pill of els.filterPills) {
-    pill.addEventListener("click", () => {
-      state.filter = pill.dataset.filter || "all";
-      for (const p of els.filterPills) {
-        const active = p === pill;
-        p.classList.toggle("active", active);
-        p.setAttribute("aria-selected", String(active));
+  for (const tab of els.filterTabs) {
+    tab.addEventListener("click", () => {
+      state.filter = tab.dataset.filter || "all";
+      for (const t of els.filterTabs) {
+        const active = t === tab;
+        t.classList.toggle("active", active);
+        t.setAttribute("aria-selected", String(active));
       }
       renderReceipts();
     });
   }
 
   els.receiptsList.addEventListener("click", (e) => {
-    const card = e.target.closest("[data-receipt-id]");
-    if (!card) return;
-    const id = Number(card.dataset.receiptId);
+    const row = e.target.closest("[data-receipt-id]");
+    if (!row) return;
+    const id = Number(row.dataset.receiptId);
     if (id) void openReceiptDetail(id);
   });
 
-  els.modalCloseBtn.addEventListener("click", () => {
-    els.detailModal.hidden = true;
-    state.activeReceiptId = null;
-  });
+  els.modalCloseBtn.addEventListener("click", closeDetailModal);
   els.detailModal.addEventListener("click", (e) => {
     if (e.target === els.detailModal) {
-      els.detailModal.hidden = true;
-      state.activeReceiptId = null;
+      closeDetailModal();
     }
   });
 
@@ -635,6 +967,7 @@ function bindEvents() {
 }
 
 async function init() {
+  loadAutoCropPref();
   updateNetworkStatus();
   bindEvents();
 
@@ -645,7 +978,12 @@ async function init() {
   state.receipts = loadCachedReceipts();
   renderReceipts();
 
-  const items = await queue.listItems();
+  let items = [];
+  try {
+    items = await queue.listItems();
+  } catch {
+    items = [];
+  }
   renderQueue(items);
   queue.startAutoSync();
 
