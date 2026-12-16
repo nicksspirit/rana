@@ -1,0 +1,19 @@
+filename,condition,expected_total,expected_item_count,notes
+reciept_20250329_20481396.png,clean_scan,9.99,1,Safeway; verified by eye
+reciept_20250329_20495775.png,clean_scan,57.85,6,Plato's Closet; total = sales 66.60 - bought items 8.75; verified by eye
+reciept_20250329_20504466.png,clean_scan,32.51,8,WinCo; verified by eye
+reciept_20250329_20514786.png,clean_scan,196.28,31,WinCo; long; shorthand-heavy; 31 item lines (36 units); verified by eye
+reciept_20250329_20530919.png,clean_scan,14.50,2,McDonald's; blurry scan; $5 meal = 5.00; verified by eye
+reciept_20250329_20542631.png,clean_scan,227.20,6,Nike; long; per-item 60% discounts; verified by eye
+reciept_20250329_20551102.png,clean_scan,,,
+reciept_20250329_20560628.png,clean_scan,,,
+reciept_20250329_20564846.png,clean_scan,,,
+reciept_20250329_20574455.png,clean_scan,,,
+reciept_20250329_20582513.png,clean_scan,,,
+reciept_20250329_20593357.png,clean_scan,,,
+reciept_20250329_21002585.png,clean_scan,,,
+reciept_20250329_21022167.png,clean_scan,,,
+reciept_20250329_21032834.png,clean_scan,,,
+reciept_20250329_21043115.png,clean_scan,,,
+reciept_20250329_21054993.png,clean_scan,,,
+reciept_20250329_21072658.png,clean_scan,,,
