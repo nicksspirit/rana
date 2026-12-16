@@ -57,17 +57,10 @@ with app.setup:
         "gemini-3-flash": {"in_per_mtok": 0.50, "out_per_mtok": 3.00},
         # OCR ($4/1000 pages) plus document annotations; unverified estimate.
         "mistral-ocr": {"per_page": 0.005},
-        # Runs on a local Ollama server (e.g. on the fold3 phone): no API cost.
-        "deepseek-ocr-ollama": {"per_page": 0.0},
         # Ollama Cloud is billed as a subscription, so marginal cost is $0.
         "deepseek-v4.1-flash-ollama-cloud": {"per_page": 0.0},
         "ocria-nano": {"per_page": 0.0},
         "tesseract": {"per_page": 0.0},
-    }
-
-    # Local Ollama OCR models: name -> (model env var, default tag, prompt the model card documents).
-    LOCAL_OLLAMA_OCR = {
-        "deepseek-ocr-ollama": ("DEEPSEEK_OCR_MODEL", "deepseek-ocr:3b", "Free OCR."),
     }
 
     VISION_PROMPT = (
@@ -487,39 +480,6 @@ def run_mistral(image_bytes: bytes, mime: str) -> dict:
 
 
 @app.function
-def run_ollama_ocr(provider: str, image_bytes: bytes, mime: str) -> dict:
-    """An OCR model on a local Ollama server. Text-only output goes through the
-    heuristic parser, like Tesseract and OCRia-nano. Output is capped so a model
-    that loops (or a slow CPU) cannot stall the batch forever."""
-    from ollama import Client
-
-    env_var, default, prompt = LOCAL_OLLAMA_OCR[provider]
-    client = Client(host=os.environ["OLLAMA_LOCAL_URL"], timeout=float(os.environ.get("OLLAMA_LOCAL_TIMEOUT", 900)))
-    response = client.chat(
-        model=os.environ.get(env_var, default),
-        messages=[{"role": "user", "content": prompt, "images": [image_bytes]}],
-        options={"temperature": 0, "num_predict": 1536},
-    )
-    return {"raw_text": response.message.content, "extraction": None}
-
-
-@app.function
-def ollama_local_status(provider: str):
-    env_var, default, _ = LOCAL_OLLAMA_OCR[provider]
-    model = os.environ.get(env_var, default)
-    url = os.environ.get("OLLAMA_LOCAL_URL")
-    if not url:
-        return False, f"set OLLAMA_LOCAL_URL to a local Ollama server with {model} pulled"
-    try:
-        from ollama import Client
-
-        names = {m.model for m in Client(host=url, timeout=5).list().models}
-    except Exception as exc:  # server down or unreachable
-        return False, f"Ollama at {url} unreachable: {type(exc).__name__}"
-    return (True, f"{model} on {url}") if model in names else (False, f"{model} not pulled on {url}")
-
-
-@app.function
 def parse_json_reply(text: str) -> dict:
     """JSON from a model reply that may wrap it in a ```json fence or add prose."""
     body = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", text.strip())
@@ -581,8 +541,6 @@ def provider_registry() -> dict:
                        lambda b, m: run_liteparse("ocria-nano", b, m)),
         "tesseract": ("ocr", "local offline comparison", lambda: liteparse_status("tesseract"),
                       lambda b, m: run_liteparse("tesseract", b, m)),
-        "deepseek-ocr-ollama": ("ocr", "local OCR model (Ollama)", lambda: ollama_local_status("deepseek-ocr-ollama"),
-                                lambda b, m: run_ollama_ocr("deepseek-ocr-ollama", b, m)),
         "deepseek-v4.1-flash-ollama-cloud": ("vision", "dev vision (Ollama Cloud)", lambda: env_status("OLLAMA_API_KEY"),
                                              run_ollama_cloud),
         "gemini-3-flash": ("vision", "production", lambda: env_status("GEMINI_API_KEY", "GOOGLE_API_KEY"),
@@ -642,7 +600,7 @@ def _():
     * Local backends (`OCRia-nano-1` via LiteParse, Tesseract) run on CPU, fully offline.
     * Cloud backends run only when their key is set; otherwise they are skipped.
     * Results are cached in `data/ocr_eval_cache/`, so re-runs are free and fast.
-    * OCR-only backends (OCRia-nano, Tesseract, DeepSeek-OCR) go through a heuristic
+    * OCR-only backends (OCRia-nano, Tesseract) go through a heuristic
       text parser; vision LLMs and Mistral OCR (document annotations) return
       structured JSON in the same receipt schema.
     """)
