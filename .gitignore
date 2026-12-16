@@ -1,0 +1,15 @@
+# Local agent tooling
+.agents/
+.pi/
+# Local secrets (API keys)
+.env
+.venv/
+__pycache__/
+__marimo__/
+# Sample receipt images contain partial card numbers; keep them local.
+data/sample_receipts/*.png
+data/sample_receipts/*.jpg
+data/sample_receipts/*.jpeg
+data/ocr_eval_cache/
+# Sample receipt archive (personal data); the notebook extracts it locally.
+data/*.zip
