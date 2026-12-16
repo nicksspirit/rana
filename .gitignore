@@ -1,3 +1,6 @@
+# Local agent tooling
+.agents/
+.pi/
 # Local secrets (API keys)
 .env
 .venv/

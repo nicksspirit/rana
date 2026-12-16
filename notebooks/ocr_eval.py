@@ -5,8 +5,6 @@
 #     "liteparse>=2.25",
 #     "pillow>=11",
 #     "altair>=5.5",
-#     "anthropic>=2.21",
-#     "google-genai>=3.10",
 #     "mistralai>=3.12",
 #     "ollama>=0.6.5",
 # ]
@@ -49,12 +47,9 @@ with app.setup:
     # Receipts taller than this (px, at ~600px width) count as "long".
     LONG_RECEIPT_PX = 1500
 
-    # USD list prices, checked 2026-12-15. Verify before using them for a
-    # decision: providers change prices often, and the Gemini 3 Flash output
-    # price was not confirmed on the official page.
+    # USD list prices, checked 2026-12-15. Verify before budgeting: providers
+    # change prices often.
     PRICES = {
-        "claude-haiku": {"in_per_mtok": 0.10, "out_per_mtok": 0.50},
-        "gemini-3-flash": {"in_per_mtok": 0.50, "out_per_mtok": 3.00},
         # OCR ($4/1000 pages) plus document annotations; unverified estimate.
         "mistral-ocr": {"per_page": 0.005},
         # Ollama Cloud is billed as a subscription, so marginal cost is $0.
@@ -253,20 +248,22 @@ def shorthand_ratio(names: list[str]) -> float:
     def is_shorthand(token):
         letters = re.sub(r"[^A-Za-z]", "", token)
         vowels = sum(c in "AEIOUaeiou" for c in letters)
-        return ("," in token or "/" in token) or (2 <= len(letters) <= 5 and vowels <= 1)
+        return ("," in token or "/" in token) or (3 <= len(letters) <= 5 and vowels == 0)
 
     return sum(is_shorthand(t) for t in tokens) / len(tokens)
 
 
 @app.function
 def as_number(value) -> float | None:
-    """A number, or a string like "$1,196.28"; anything else is None."""
+    """A number, or a string like "$1,196.28" / "10.15 FS"; anything else is None."""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         return float(value)
     if isinstance(value, str):
-        return float_or_none(value.replace("$", "").replace(",", "").strip())
+        cleaned = value.replace("$", "").replace(",", "")
+        match = re.match(r"^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s+[A-Za-z]{1,3})?\s*$", cleaned)
+        return float_or_none(match.group(1)) if match else None
     return None
 
 
@@ -286,8 +283,14 @@ def normalize_extraction(data):
     items = []
     for item in out.get("line_items") or []:
         if isinstance(item, dict):
-            name = next((item[k] for k in ("name", "description", "item", "product") if item.get(k)), "")
-            price = next((item[k] for k in ("price", "amount", "total", "line_total") if k in item), None)
+            name = next(
+                (item[k] for k in ("name", "item_name", "description", "item", "product", "title", "label") if item.get(k)),
+                "",
+            )
+            price = next(
+                (item[k] for k in ("price", "final_price", "unit_price", "amount", "total", "line_total", "cost") if k in item),
+                None,
+            )
             items.append({"name": str(name), "price": price})
     out["line_items"] = items
     return out
@@ -298,20 +301,23 @@ def score(extraction: dict | None, receipt: dict) -> dict:
     """Ground-truth-free checks, plus label checks where labels.csv has values."""
     ex = extraction or {}
     items = [i for i in (ex.get("line_items") or []) if isinstance(i, dict)]
-    # Models that ignore the schema may send amounts as strings ("$196.28").
-    prices = [p for p in (as_number(i.get("price")) for i in items) if p is not None]
-    items_sum = round(sum(prices), 2) if prices else None
+    # Models that ignore the schema may send amounts as strings ("$196.28", "10.15 FS").
+    prices = [as_number(i.get("price")) for i in items]
+    valid_items = sum(1 for i, p in zip(items, prices) if (i.get("name") or "").strip() and p is not None)
+    items_sum = round(sum(prices), 2) if prices and all(p is not None for p in prices) else None
     total, subtotal, tax = (as_number(ex.get(k)) for k in ("total", "subtotal", "tax"))
     target = subtotal if subtotal is not None else (total - (tax or 0) if total is not None else None)
-    sum_check = None if items_sum is None or target is None else abs(items_sum - target) <= 0.05
+    sum_check = items_sum is not None and target is not None and abs(items_sum - target) <= 0.05
     exp_total, exp_count = receipt.get("expected_total"), receipt.get("expected_item_count")
     return {
         "readable": bool(ex.get("readable")) and total is not None,
         "total": total,
         "item_count": len(items),
+        "valid_item_count": valid_items,
         "items_sum": items_sum,
         "sum_check": sum_check,
-        "total_correct": None if exp_total is None or total is None else abs(total - exp_total) <= 0.01,
+        "total_correct": None if exp_total is None else (total is not None and abs(total - exp_total) <= 0.01),
+        "item_count_correct": None if exp_count is None else (len(items) == int(exp_count) and valid_items == int(exp_count)),
         "item_count_error": None if exp_count is None else int(len(items) - exp_count),
         "shorthand_ratio": round(shorthand_ratio([i.get("name", "") for i in items]), 2),
     }
@@ -342,7 +348,7 @@ def summarize(rows: list[dict], keys: tuple[str, ...]) -> list[dict]:
         groups.setdefault(tuple(row[k] for k in keys), []).append(row)
     out = []
     for key, group in sorted(groups.items(), key=lambda kv: tuple(str(k) for k in kv[0])):
-        fresh = [r["latency_s"] for r in group if not r["cached"] and r["error"] is None]
+        latencies = [r["latency_s"] for r in group if r["error"] is None and r["latency_s"] is not None]
         out.append(
             dict(zip(keys, key))
             | {
@@ -350,7 +356,8 @@ def summarize(rows: list[dict], keys: tuple[str, ...]) -> list[dict]:
                 "readable_rate": rate(r["readable"] for r in group),
                 "sum_check_rate": rate(r["sum_check"] for r in group),
                 "total_correct_rate": rate(r["total_correct"] for r in group),
-                "median_latency_s": round(statistics.median(fresh), 2) if fresh else None,
+                "item_count_correct_rate": rate(r["item_count_correct"] for r in group),
+                "median_latency_s": round(statistics.median(latencies), 2) if latencies else None,
                 "usd_per_1000": round(1000 * statistics.fmean(r["cost_usd"] for r in group), 3),
                 "errors": sum(r["error"] is not None for r in group),
             }
@@ -388,68 +395,6 @@ def run_liteparse(backend: str, image_bytes: bytes, mime: str, _parsers={}) -> d
         parser = _parsers[backend] = LiteParse(ocr_backend=backend, output_format="text", quiet=True)
     result = parser.parse(image_bytes)
     return {"raw_text": result.text, "extraction": None, "pages": result.total_pages or 1}
-
-
-@app.function
-def run_claude(image_bytes: bytes, mime: str) -> dict:
-    import anthropic
-
-    client = anthropic.Anthropic()
-    response = client.messages.create(
-        model=os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5"),
-        max_tokens=16000,
-        output_config={"effort": "low", "format": {"type": "json_schema", "schema": RECEIPT_SCHEMA}},
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": mime,
-                            "data": base64.standard_b64encode(image_bytes).decode(),
-                        },
-                    },
-                    {"type": "text", "text": VISION_PROMPT},
-                ],
-            }
-        ],
-    )
-    if response.stop_reason in ("refusal", "max_tokens"):
-        raise RuntimeError(f"stop_reason={response.stop_reason}")
-    data = json.loads(next(b.text for b in response.content if b.type == "text"))
-    return {
-        "raw_text": data.get("raw_text", ""),
-        "extraction": data,
-        "input_tokens": response.usage.input_tokens,
-        "output_tokens": response.usage.output_tokens,
-    }
-
-
-@app.function
-def run_gemini(image_bytes: bytes, mime: str) -> dict:
-    from google import genai
-    from google.genai import types
-
-    client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
-    response = client.models.generate_content(
-        model=os.environ.get("GEMINI_MODEL", "gemini-3-flash-preview"),
-        contents=[types.Part.from_bytes(data=image_bytes, mime_type=mime), VISION_PROMPT],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_json_schema=RECEIPT_SCHEMA,
-        ),
-    )
-    data = json.loads(response.text)
-    usage = response.usage_metadata
-    return {
-        "raw_text": data.get("raw_text", ""),
-        "extraction": data,
-        "input_tokens": getattr(usage, "prompt_token_count", None),
-        "output_tokens": (getattr(usage, "candidates_token_count", 0) or 0)
-        + (getattr(usage, "thoughts_token_count", 0) or 0),
-    }
 
 
 @app.function
@@ -525,15 +470,6 @@ def env_status(*keys):
 
 
 @app.function
-def anthropic_status():
-    if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
-        return True, "Anthropic credentials set"
-    if (Path.home() / ".config" / "anthropic").exists():
-        return True, "ant auth profile found"
-    return False, "set ANTHROPIC_API_KEY (or run `ant auth login`) to enable"
-
-
-@app.function
 def provider_registry() -> dict:
     """name -> (kind, tier, status_fn, run_fn). kind: ocr = text only, vision = LLM JSON."""
     return {
@@ -543,10 +479,7 @@ def provider_registry() -> dict:
                       lambda b, m: run_liteparse("tesseract", b, m)),
         "deepseek-v4.1-flash-ollama-cloud": ("vision", "dev vision (Ollama Cloud)", lambda: env_status("OLLAMA_API_KEY"),
                                              run_ollama_cloud),
-        "gemini-3-flash": ("vision", "production", lambda: env_status("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-                           run_gemini),
-        "claude-haiku": ("vision", "production", anthropic_status, run_claude),
-        "mistral-ocr": ("vision", "production OCR fallback (+ annotations)", lambda: env_status("MISTRAL_API_KEY"),
+        "mistral-ocr": ("vision", "production OCR (+ annotations)", lambda: env_status("MISTRAL_API_KEY"),
                         run_mistral),
     }
 
@@ -557,7 +490,8 @@ def run_one(provider: str, run_fn, image_bytes: bytes, mime: str, cache_dir: Pat
     digest = hashlib.sha256(image_bytes).hexdigest()[:16]
     cache_path = cache_dir / provider / f"{digest}-{PROMPT_VERSION}.json"
     if cache_path.exists():
-        return json.loads(cache_path.read_text()) | {"cached": True}
+        cached = json.loads(cache_path.read_text())
+        return cached | {"extraction": normalize_extraction(cached.get("extraction")), "cached": True}
     started = time.perf_counter()
     try:
         out, error = run_fn(image_bytes, mime), None
@@ -566,7 +500,7 @@ def run_one(provider: str, run_fn, image_bytes: bytes, mime: str, cache_dir: Pat
     latency = time.perf_counter() - started
     if out.get("extraction") is None and out.get("raw_text"):
         out["extraction"] = extract_from_text(out["raw_text"])
-    out["extraction"] = normalize_extraction(out.get("extraction"))
+    # Cache raw extraction before normalization so schema drift can be re-parsed later.
     record = {
         "raw_text": out.get("raw_text", ""),
         "extraction": out.get("extraction"),
@@ -579,7 +513,7 @@ def run_one(provider: str, run_fn, image_bytes: bytes, mime: str, cache_dir: Pat
     if error is None:  # never cache failures, so a retry re-runs them
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_text(json.dumps(record, indent=1))
-    return record | {"cached": False}
+    return record | {"extraction": normalize_extraction(record["extraction"]), "cached": False}
 
 
 # --------------------------------------------------------------------------
@@ -727,6 +661,7 @@ def _(
         _mime = "image/png" if _r["path"].suffix.lower() == ".png" else "image/jpeg"
         images[(_r["receipt"], "original")] = (_r, _r["condition"], _bytes, _mime)
         if messy_toggle.value:
+            # shortcut: seed uses list index to keep existing cached synthetic images valid; hash filename if receipts are reordered
             images[(_r["receipt"], "synthetic_messy")] = (
                 _r,
                 "messy_photo (synthetic)",
@@ -755,6 +690,7 @@ def _(
             }
         )
     if results:
+        cache_dir.mkdir(parents=True, exist_ok=True)
         with (cache_dir / "results.csv").open("w", newline="") as _f:
             _w = csv.DictWriter(_f, fieldnames=list(results[0]))
             _w.writeheader()
@@ -774,8 +710,9 @@ def _():
     * **readable** — a total was found (and the model did not flag the image unreadable).
     * **sum_check** — line items add up to the subtotal (or total − tax) within 5¢.
       This needs no ground truth, so it is the main accuracy proxy.
-    * **total_correct** — matches `expected_total` in `labels.csv` (labeled receipts only).
-    * Latency counts only fresh (uncached, successful) calls; cost is per 1,000 receipts.
+    * **total_correct** — matches `expected_total` in `labels.csv` (labeled receipts only; missing totals count as false).
+    * **item_count_correct** — matches `expected_item_count` with non-empty names and parseable prices.
+    * Latency uses each successful run's recorded time (preserved in cache); cost is per 1,000 receipts.
     """)
     return
 
@@ -803,18 +740,21 @@ def _(results, summary):
         )
         .properties(width=360, height=240, title="Extraction consistency")
     )
-    _fresh = [r for r in results if not r["cached"] and r["error"] is None]
+    _ok = [r for r in results if r["error"] is None and r["latency_s"] is not None]
     _latency = (
-        alt.Chart(alt.Data(values=_fresh))
-        .mark_boxplot()
+        alt.Chart(alt.Data(values=_ok))
+        .transform_calculate(jitter="random() - 0.5")
+        .mark_circle(size=55, opacity=0.8)
         .encode(
             x=alt.X("provider:N", title=None),
+            xOffset=alt.XOffset("jitter:Q", scale=alt.Scale(domain=[-1, 1])),
             y=alt.Y("latency_s:Q", title="Seconds per receipt"),
             color=alt.Color("condition:N", title="Condition"),
+            tooltip=["provider:N", "condition:N", "receipt:N", alt.Tooltip("latency_s:Q", format=".2f")],
         )
-        .properties(width=360, height=240, title="Latency (fresh calls)")
+        .properties(width=360, height=240, title="Latency (seconds per receipt)")
     )
-    (_rate | _latency) if _fresh else _rate
+    (_rate | _latency) if _ok else _rate
     return
 
 
@@ -824,8 +764,8 @@ def _():
     ## Failure modes
 
     `sum_check` pass rate on the slices issue #20 cares about: messy photos,
-    long receipts (≥1500px), and shorthand-heavy receipts (≥30% of item tokens
-    look like `PPR,BELL` / `BRY` in at least one backend's read).
+    long receipts (≥1500px), and shorthand-heavy receipts (median ≥30% of item
+    tokens look like `PPR,BELL` / `BRY` across readable backends).
     """)
     return
 
@@ -833,15 +773,17 @@ def _():
 @app.cell
 def _(results):
     mo.stop(not results)
-    _shorthand = {}
+    _shorthand_samples: dict[str, list[float]] = {}
     for _row in results:
-        _shorthand[_row["receipt"]] = max(_shorthand.get(_row["receipt"], 0), _row["shorthand_ratio"])
+        if _row["readable"] and _row["item_count"] > 0:
+            _shorthand_samples.setdefault(_row["receipt"], []).append(_row["shorthand_ratio"])
+    _shorthand = {k: statistics.median(v) for k, v in _shorthand_samples.items()}
     _slices = {
         "all": lambda r: True,
-        "clean scans": lambda r: r["variant"] == "original",
-        "messy photos": lambda r: r["variant"] == "synthetic_messy",
+        "clean scans": lambda r: r["condition"] == "clean_scan",
+        "messy photos": lambda r: r["condition"].startswith("messy_photo"),
         "long receipts": lambda r: r["long_receipt"],
-        "shorthand-heavy": lambda r: _shorthand[r["receipt"]] >= 0.3,
+        "shorthand-heavy": lambda r: _shorthand.get(r["receipt"], 0.0) >= 0.3,
     }
     failure_modes = []
     for _provider in sorted({r["provider"] for r in results}):
@@ -897,8 +839,13 @@ def _(images, receipt_picker, records, results):
             continue
         _rec = records[(_row["provider"], _name, _variant)]
         _ex = _rec["extraction"] or {}
+        _items_label = (
+            f"{_row['item_count']} ({_row['valid_item_count']} valid)"
+            if _row["valid_item_count"] != _row["item_count"]
+            else str(_row["item_count"])
+        )
         _metrics = mo.md(
-            f"total **{_row['total']}** · items {_row['item_count']} (sum {_row['items_sum']}) · "
+            f"total **{_row['total']}** · items {_items_label} (sum {_row['items_sum']}) · "
             f"sum_check **{_row['sum_check']}** · {_rec['latency_s']}s · ${_rec['cost_usd']:.5f}"
             + (f"\n\n⚠️ `{_rec['error']}`" if _rec["error"] else "")
         )
