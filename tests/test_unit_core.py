@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from rana.chunking import dedupe_chunk_items
 from rana.parser import parse_receipt_text
 from rana.pipeline import build_highlight_boxes, merge_chunk_extractions
 from rana.schemas import ChunkRecord, LineItem, ReceiptExtraction, ReceiptOut, as_number
@@ -243,3 +244,39 @@ def test_build_highlight_boxes_vertical_rotated_lines() -> None:
         "8.68": "total",
         "12/15/26 16:24": "date",
     }
+
+
+def test_parse_receipt_text_costco_amount_and_tender_fallbacks() -> None:
+    costco_footer = "\n".join(
+        [
+            "SUBTOTAL 251.63",
+            "TAX 0.00",
+            "TOTAL 25 63",
+            "APPROVED - Purchase",
+            "AMOUNT: $251.63",
+            "Visa 251.63",
+        ]
+    )
+    ext = parse_receipt_text(costco_footer)
+    assert ext.total == 251.63
+
+    tender_only = "\n".join(["COFFEE 12.40", "BAGEL 6.00", "Visa 18.40"])
+    tender_ext = parse_receipt_text(tender_only)
+    assert tender_ext.total == 18.40
+
+    items_only = "\n".join(["48757 SPRING MIX 4.99", "12345 BANANAS 1.99"])
+    items_ext = parse_receipt_text(items_only)
+    assert items_ext.total is None
+
+
+def test_dedupe_chunk_items_strips_single_letter_flag_prefix() -> None:
+    chunk0 = [LineItem(name="48757 SPRING MIX", price=4.99, chunk_index=0)]
+    chunk1 = [
+        LineItem(name="E 48757 SPRING MIX", price=4.99, chunk_index=1),
+        LineItem(name="99999 ALMOND MILK", price=6.49, chunk_index=1),
+    ]
+    merged = dedupe_chunk_items([(0, chunk0), (1, chunk1)])
+    assert [(it.name, it.price) for it in merged] == [
+        ("48757 SPRING MIX", 4.99),
+        ("99999 ALMOND MILK", 6.49),
+    ]

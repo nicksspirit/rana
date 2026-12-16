@@ -123,6 +123,7 @@ def parse_receipt_text(text: str, *, chunk_index: int = 0) -> ReceiptExtraction:
     has_fees = False
     total: float | None = None
     fallback_total: float | None = None
+    tender_total: float | None = None
 
     for raw_line in lines:
         two_m = _TWO_PRICES_RE.search(raw_line)
@@ -147,8 +148,13 @@ def parse_receipt_text(text: str, *, chunk_index: int = 0) -> ReceiptExtraction:
         elif re.search(r"\bTOTAL\b", upper) and not _NON_TOTAL_QUALIFIER_RE.search(upper):
             # Take the LAST total line (handles multi-step totals like Sales Total -> TOTAL).
             total = value
-        elif re.search(r"BALANCE|AMOUNT\s+DUE|PAYMENT\s+AMOUNT", upper):
+        elif re.search(r"\b(?:BALANCE|AMOUNT\s+DUE|PAYMENT\s+AMOUNT)\b|^\s*AMOUNT\s*:?\s*$", upper):
             fallback_total = value
+        elif re.match(
+            r"^\s*(?:VISA|MASTERCARD|MC|AMEX|DISCOVER|DEBIT|CREDIT)(?:\s+(?:CARD|CREDIT|DEBIT))?\s*:?\s*$",
+            upper,
+        ):
+            tender_total = value
         elif "@" in raw_line or _SKIP_ITEM_RE.search(upper) or not re.search(r"[A-Za-z]{2}", label):
             continue
         else:
@@ -176,7 +182,7 @@ def parse_receipt_text(text: str, *, chunk_index: int = 0) -> ReceiptExtraction:
                     )
                 )
 
-    final_total = total if total is not None else fallback_total
+    final_total = total if total is not None else (fallback_total if fallback_total is not None else tender_total)
     return ReceiptExtraction.model_validate(
         {
             "raw_text": text or "",

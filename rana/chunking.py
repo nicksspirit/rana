@@ -117,7 +117,8 @@ def slice_receipt_image(
 
 
 def _item_sig(item: LineItem) -> tuple[str, float | None]:
-    norm_name = re.sub(r"[^a-z0-9]", "", item.name.lower())
+    norm = re.sub(r"^[a-z]\s+", "", item.name.lower().strip())
+    norm_name = re.sub(r"[^a-z0-9]", "", norm)
     price = round(item.price, 2) if item.price is not None else None
     return norm_name, price
 
