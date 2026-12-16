@@ -47,8 +47,16 @@ _CARD_LAST4_PATTERNS = [
 ]
 _KNOWN_MERCHANTS_RE = re.compile(
     r"\b(SAFEWAY|TRADER\s+JOE'?S|WHOLE\s+FOODS|FRED\s+MEYER|WINCO|COSTCO|TARGET|WALMART|"
-    r"MCDONALD'?S|PLATO'?S\s+CLOSET|NEW\s+SEASONS|QFC|ALBERTSONS|KROGER|CVS|WALGREENS|STARBUCKS)\b",
+    r"MCDONALD'?S|CHICK-FIL-A|PLATO'?S\s+CLOSET|NEW\s+SEASONS|QFC|ALBERTSONS|KROGER|CVS|WALGREENS|STARBUCKS)\b",
     re.IGNORECASE,
+)
+_BARE_WHOLESALE_RE = re.compile(r"^\s*WHOLESALE\s*$", re.IGNORECASE)
+_COSTCO_MARKERS_RE = re.compile(
+    r"\b(?:COSTCO|KIRKLAND|BOTTOM\s+OF\s+BASKET|BOB\s+COUNT|INSTANT\s+SAVINGS|KS\s+[A-Z])\b",
+    re.IGNORECASE,
+)
+_MERCHANT_ALIASES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:chick[\s\-]+f[il1!][l1][\s\-=]*a|welcome\s+to\s+chick-)", re.IGNORECASE), "CHICK-FIL-A"),
 )
 _QTY_UNIT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(lb|oz|kg|g|ct|pk|ea)?\b\s*(?:@|x)?\s*", re.IGNORECASE)
 
@@ -69,6 +77,14 @@ def _extract_merchant(lines: list[str]) -> str | None:
         m = _KNOWN_MERCHANTS_RE.search(line)
         if m:
             return m.group(1).upper()
+    if any(_BARE_WHOLESALE_RE.match(ln) for ln in lines[:2]) or (
+        any(_BARE_WHOLESALE_RE.match(ln) for ln in lines[:6])
+        and any(_COSTCO_MARKERS_RE.search(ln) for ln in lines)
+    ):
+        return "COSTCO"
+    for pat, canonical in _MERCHANT_ALIASES:
+        if any(pat.search(ln) for ln in lines):
+            return canonical
     for line in lines[:6]:
         cleaned = line.strip(" *#-=_.")
         if not cleaned or len(cleaned) < 3:

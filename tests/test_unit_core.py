@@ -280,3 +280,14 @@ def test_dedupe_chunk_items_strips_single_letter_flag_prefix() -> None:
         ("48757 SPRING MIX", 4.99),
         ("99999 ALMOND MILK", 6.49),
     ]
+
+
+def test_extract_merchant_costco_wholesale_chick_fil_a_and_generic_wholesale() -> None:
+    costco = parse_receipt_text("WHOLESALE\nBOB Count 1\nKS SPIN RAV 12.99\nTOTAL 12.99")
+    assert costco.merchant == "COSTCO"
+
+    chick_fil_a = parse_receipt_text("Welcome to Chick-i X05\nForgot-10 Sean Chick-f1l A app\nTOTAL 8.49")
+    assert chick_fil_a.merchant == "CHICK-FIL-A"
+
+    generic = parse_receipt_text("ACME WHOLESALE FOODS\nMILK 3.99\nTOTAL 3.99")
+    assert generic.merchant == "ACME WHOLESALE FOODS"
