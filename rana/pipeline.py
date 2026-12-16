@@ -170,30 +170,46 @@ def build_highlight_boxes(
     receipt: ReceiptOut,
 ) -> list[HighlightBox]:
     """Group OCR boxes into visual lines, strip word-split PII, and classify highlights."""
-    sorted_raw = sorted(
-        (r for r in raw_boxes if str(r.get("text", "")).strip()),
-        key=lambda r: (float(r["y"]) + float(r["h"]) * 0.5, float(r["x"])),
+    non_empty = [r for r in raw_boxes if str(r.get("text", "")).strip()]
+    multi_char = [
+        r
+        for r in non_empty
+        if len(re.sub(r"\s+", " ", str(r.get("text", ""))).strip()) >= 3
+    ]
+    vertical = bool(multi_char) and (
+        sum(1 for r in multi_char if float(r["h"]) > float(r["w"]) * 1.5) > len(multi_char) / 2
     )
+    tol_factor = 0.6 if vertical else 0.5
+
+    def _center(r: Mapping[str, Any]) -> float:
+        return (float(r["x"]) + float(r["w"]) * 0.5) if vertical else (float(r["y"]) + float(r["h"]) * 0.5)
+
+    def _span(r: Mapping[str, Any]) -> float:
+        return float(r["w"]) if vertical else float(r["h"])
+
+    def _within(r: Mapping[str, Any]) -> float:
+        return float(r["y"]) if vertical else float(r["x"])
+
+    sorted_raw = sorted(non_empty, key=lambda r: (_center(r), _within(r)))
     lines: list[dict[str, Any]] = []
     for raw in sorted_raw:
-        y = float(raw["y"])
-        h = float(raw["h"])
-        cy = y + h * 0.5
+        center = _center(raw)
+        span = _span(raw)
         placed = False
         for line in lines:
-            if abs(cy - line["cy"]) <= max(h, line["h"]) * 0.5:
+            if abs(center - line["center"]) <= max(span, line["span"]) * tol_factor:
                 line["boxes"].append(raw)
                 n = len(line["boxes"])
-                line["cy"] = (line["cy"] * (n - 1) + cy) / n
-                line["h"] = max(line["h"], h)
+                line["center"] = (line["center"] * (n - 1) + center) / n
+                line["span"] = max(line["span"], span)
                 placed = True
                 break
         if not placed:
-            lines.append({"cy": cy, "h": h, "boxes": [raw]})
+            lines.append({"center": center, "span": span, "boxes": [raw]})
 
     boxes: list[HighlightBox] = []
     for line in lines:
-        line_boxes = sorted(line["boxes"], key=lambda b: float(b["x"]))
+        line_boxes = sorted(line["boxes"], key=_within)
         spans: list[tuple[Mapping[str, Any], int, int]] = []
         parts: list[str] = []
         cursor = 0

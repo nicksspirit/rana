@@ -193,3 +193,53 @@ def test_as_number_rejects_non_finite() -> None:
     assert as_number(float("nan")) is None
     assert as_number(float("inf")) is None
     assert as_number("$12.34") == 12.34
+
+
+def test_build_highlight_boxes_vertical_rotated_lines() -> None:
+    receipt = ReceiptOut(
+        id=1,
+        status="ok",
+        image_path="rot.jpg",
+        image_size_bytes=100,
+        image_sha256="rot",
+        image_url="/api/receipts/1/image",
+        mime_type="image/jpeg",
+        provider="ocria-nano",
+        merchant="NEW SEASONS",
+        address="14805 SW Barrows Road",
+        receipt_date="12/15/26",
+        tax=0.0,
+        total=8.68,
+        raw_text="",
+        line_items=[LineItem(name="CEREBELLY BABY", price=4.39, raw_line="CEREBELLY BABY 4.39")],
+        created_at="2026-12-15T16:24:00Z",
+        updated_at="2026-12-15T16:24:00Z",
+    )
+
+    # 90-degree rotated landscape receipt: each text line runs vertically (h > w * 1.5)
+    # at its own x column, with tokens ordered top-to-bottom along y.
+    raw_boxes = [
+        {"x": 0.10, "y": 0.20, "w": 0.02, "h": 0.25, "text": "NEW SEASONS"},
+        {"x": 0.15, "y": 0.18, "w": 0.02, "h": 0.30, "text": "14805 SW Barrows Road"},
+        {"x": 0.30, "y": 0.15, "w": 0.02, "h": 0.28, "text": "CEREBELLY BABY"},
+        {"x": 0.30, "y": 0.65, "w": 0.02, "h": 0.10, "text": "4.39"},
+        {"x": 0.40, "y": 0.15, "w": 0.02, "h": 0.10, "text": "TAX"},
+        {"x": 0.40, "y": 0.65, "w": 0.02, "h": 0.10, "text": "0.00"},
+        {"x": 0.45, "y": 0.15, "w": 0.02, "h": 0.18, "text": "BALANCE"},
+        {"x": 0.45, "y": 0.65, "w": 0.02, "h": 0.10, "text": "8.68"},
+        {"x": 0.55, "y": 0.20, "w": 0.02, "h": 0.25, "text": "12/15/26 16:24"},
+    ]
+
+    boxes = build_highlight_boxes(raw_boxes, receipt)
+    kinds = {b.text: b.kind for b in boxes}
+    assert kinds == {
+        "NEW SEASONS": "merchant",
+        "14805 SW Barrows Road": "address",
+        "CEREBELLY BABY": "item",
+        "4.39": "item",
+        "TAX": "tax",
+        "0.00": "tax",
+        "BALANCE": "total",
+        "8.68": "total",
+        "12/15/26 16:24": "date",
+    }
