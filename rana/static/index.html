@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#0d9488">
+  <meta name="description" content="Offline-first receipt capture and OCR">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Rana — Receipt Capture</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png">
+  <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <img src="/static/icons/icon-192.png" alt="" class="brand-icon" width="32" height="32">
+        <div>
+          <h1 class="brand-title">Rana</h1>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <span id="network-pill" class="status-pill status-online" role="status" aria-live="polite">
+          <span class="dot"></span>
+          <span id="network-label">Online</span>
+        </span>
+
+        <button id="install-btn" class="btn btn-secondary btn-sm" type="button" hidden>
+          Install App
+        </button>
+
+        <label class="provider-wrap" for="provider-select">
+          <span class="sr-only">OCR Provider</span>
+          <select id="provider-select" class="provider-select" aria-label="OCR Provider">
+            <option value="ocria-nano">ocria-nano (local)</option>
+          </select>
+        </label>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="toast-banner" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <section class="card capture-card" id="capture-dropzone" aria-labelledby="capture-heading">
+      <div class="capture-header">
+        <h2 id="capture-heading">Capture Receipt</h2>
+        <p class="muted">Snap a photo or pick a JPG/PNG. Works offline and syncs automatically.</p>
+      </div>
+
+      <div class="capture-actions">
+        <button id="snap-btn" class="btn btn-primary btn-lg" type="button">
+          Snap Receipt
+        </button>
+        <button id="choose-btn" class="btn btn-secondary btn-lg" type="button">
+          Choose Photo
+        </button>
+      </div>
+
+      <input id="camera-input" type="file" accept="image/*" capture="environment" hidden>
+      <input id="file-input" type="file" accept="image/jpeg,image/png" hidden>
+    </section>
+
+    <section class="card" id="queue-section" aria-labelledby="queue-heading">
+      <div class="section-header">
+        <h2 id="queue-heading">Upload Queue</h2>
+        <div class="queue-actions">
+          <button id="sync-now-btn" class="btn btn-secondary btn-sm" type="button">Sync Now</button>
+          <button id="clear-synced-btn" class="btn btn-ghost btn-sm" type="button">Clear Synced</button>
+        </div>
+      </div>
+
+      <div id="queue-summary" class="summary-badges" aria-label="Queue summary"></div>
+      <ul id="queue-list" class="queue-list"></ul>
+      <p id="queue-empty" class="muted empty-state">No queued captures.</p>
+    </section>
+
+    <section class="card" id="receipts-section" aria-labelledby="receipts-heading">
+      <div class="section-header">
+        <h2 id="receipts-heading">Receipts</h2>
+        <span id="receipts-count" class="muted count-label">0</span>
+      </div>
+
+      <div class="filter-pills" role="tablist" aria-label="Filter receipts by status">
+        <button class="pill active" type="button" data-filter="all" role="tab" aria-selected="true">All</button>
+        <button class="pill" type="button" data-filter="ok" role="tab" aria-selected="false">OK</button>
+        <button class="pill" type="button" data-filter="partial" role="tab" aria-selected="false">Partial</button>
+        <button class="pill" type="button" data-filter="unreadable" role="tab" aria-selected="false">Unreadable</button>
+      </div>
+
+      <div id="receipts-list" class="receipts-list"></div>
+      <p id="receipts-empty" class="muted empty-state" hidden>No receipts match this filter.</p>
+    </section>
+  </main>
+
+  <div id="detail-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="detail-title">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <h2 id="detail-title">Receipt</h2>
+          <span id="detail-status-badge" class="badge"></span>
+        </div>
+        <button id="modal-close-btn" class="btn btn-ghost btn-icon" type="button" aria-label="Close receipt details">
+          ✕
+        </button>
+      </div>
+
+      <div id="detail-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <input id="retake-camera-input" type="file" accept="image/*" capture="environment" hidden>
+  <input id="retake-file-input" type="file" accept="image/jpeg,image/png" hidden>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

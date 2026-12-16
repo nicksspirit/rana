@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+import re
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+
+ReceiptStatus = Literal["ok", "unreadable", "partial"]
+
+
+def as_number(value: Any) -> float | None:
+    """Parse a float from a number or currency/flag string like '$10.15 FS'."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        cleaned = value.replace("$", "").replace(",", "").strip()
+        match = re.match(r"^([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s+[A-Za-z]{1,3})?$", cleaned)
+        if match:
+            try:
+                return float(match.group(1))
+            except ValueError:
+                return None
+    return None
+
+
+def _normalize_card_last4(value: Any) -> str | None:
+    if value is None:
+        return None
+    digits = re.sub(r"\D", "", str(value))
+    if len(digits) >= 4:
+        return digits[-4:]
+    return None
+
+
+class LineItem(BaseModel):
+    name: str
+    price: float | None = None
+    quantity: float | None = None
+    unit: str | None = None
+    raw_line: str | None = None
+    chunk_index: int = 0
+
+
+class ReceiptExtraction(BaseModel):
+    raw_text: str = ""
+    merchant: str | None = None
+    address: str | None = None
+    receipt_date: str | None = None
+    subtotal: float | None = None
+    tax: float | None = None
+    fees: float | None = None
+    total: float | None = None
+    card_last4: str | None = None
+    line_items: list[LineItem] = Field(default_factory=list)
+    readable: bool = True
+
+    @field_validator("card_last4", mode="before")
+    @classmethod
+    def _validate_card_last4(cls, v: Any) -> str | None:
+        return _normalize_card_last4(v)
+
+
+class ChunkRecord(BaseModel):
+    chunk_index: int
+    y_start: int
+    y_end: int
+    status: Literal["ok", "failed"]
+    error: str | None = None
+    raw_text: str = ""
+    item_count: int = 0
+    extracted_total: float | None = None
+
+
+class ReceiptOut(BaseModel):
+    id: int
+    status: ReceiptStatus
+    unreadable_reason: str | None = None
+    duplicate: bool = False
+    image_path: str
+    image_size_bytes: int
+    image_sha256: str
+    image_url: str
+    mime_type: str
+    provider: str
+    fallback_from: str | None = None
+    enrichment_error: str | None = None
+    merchant: str | None = None
+    address: str | None = None
+    receipt_date: str | None = None
+    subtotal: float | None = None
+    tax: float | None = None
+    fees: float | None = None
+    total: float | None = None
+    card_last4: str | None = None
+    raw_text: str = ""
+    line_items: list[LineItem] = Field(default_factory=list)
+    chunks_total: int = 1
+    chunks_succeeded: int = 1
+    chunks_failed: int = 0
+    chunks: list[ChunkRecord] = Field(default_factory=list)
+    created_at: str
+    updated_at: str
+
+
+def normalize_extraction_dict(data: dict[str, Any]) -> dict[str, Any]:
+    """Normalize messy LLM/OCR JSON into ReceiptExtraction-compatible shape."""
+    out = dict(data)
+    if not out.get("receipt_date") and out.get("date"):
+        out["receipt_date"] = out.pop("date")
+
+    if not out.get("line_items"):
+        for alias in ("items", "lineItems", "line items", "products"):
+            if isinstance(out.get(alias), list):
+                out["line_items"] = out.pop(alias)
+                break
+
+    items: list[dict[str, Any]] = []
+    for item in out.get("line_items") or []:
+        if not isinstance(item, dict):
+            continue
+        name = next(
+            (
+                item[k]
+                for k in ("name", "item_name", "description", "item", "product", "title", "label")
+                if item.get(k)
+            ),
+            "",
+        )
+        raw_price = next(
+            (
+                item[k]
+                for k in ("price", "final_price", "unit_price", "amount", "total", "line_total", "cost")
+                if k in item
+            ),
+            None,
+        )
+        qty = as_number(item.get("quantity") if "quantity" in item else item.get("qty"))
+        items.append(
+            {
+                "name": str(name).strip(),
+                "price": as_number(raw_price),
+                "quantity": qty,
+                "unit": str(item["unit"]).strip() if item.get("unit") else None,
+                "raw_line": str(item["raw_line"]) if item.get("raw_line") is not None else None,
+                "chunk_index": int(item.get("chunk_index", 0) or 0),
+            }
+        )
+    out["line_items"] = [i for i in items if i["name"]]
+
+    for num_field in ("subtotal", "tax", "fees", "total"):
+        if num_field in out:
+            out[num_field] = as_number(out[num_field])
+
+    if "card_last4" in out:
+        out["card_last4"] = _normalize_card_last4(out["card_last4"])
+    if out.get("raw_text") is None:
+        out["raw_text"] = ""
+    return out
