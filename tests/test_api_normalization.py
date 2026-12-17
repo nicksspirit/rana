@@ -304,3 +304,30 @@ def test_other_store_and_restaurant_validation_and_size_distinction_api(
     assert items[0]["variant_id"] != items[1]["variant_id"]
     assert items[2]["normalization_status"] == "unknown"
     assert items[2]["canonical_name"] is None
+
+
+def test_renormalize_endpoint_and_sized_variant_persistence(app_factory) -> None:
+    ext = ReceiptExtraction(
+        raw_text="CAM ASIA SUPERMARKET\nThai Jasmine Rice-5lb 9.99\nTOTAL 9.99",
+        merchant="CAM Asia Supermarket",
+        address="100 Main St",
+        total=9.99,
+        line_items=[LineItem(name="Thai Jasmine Rice-5lb", price=9.99)],
+    )
+    client, _, _ = app_factory(providers={"ocria-nano": StubProvider(result=ext)})
+    img = make_readable_image(fmt="JPEG", seed=404)
+    created = client.post("/api/receipts", files={"file": ("cam.jpg", img, "image/jpeg")})
+    assert created.status_code == 201
+    item = created.json()["line_items"][0]
+    assert item["canonical_name"] == "5 lb jasmine rice"
+    assert item["parent_category"] == "Pantry"
+    assert item["subcategory"] == "Rice & Grains"
+    assert item["variant_id"] is not None
+
+    renorm = client.post("/api/receipts/renormalize")
+    assert renorm.status_code == 200
+    assert renorm.json() == {
+        "processed": 1,
+        "categorized_items": 1,
+        "unknown_items": 0,
+    }

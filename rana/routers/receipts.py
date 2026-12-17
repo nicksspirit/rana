@@ -86,6 +86,29 @@ def check_receipt_images(
     return pipe.check_all_images()
 
 
+@router.post("/api/receipts/renormalize")
+async def renormalize_all_receipts(
+    pipe: ReceiptPipeline = Depends(get_pipeline),
+) -> dict[str, int]:
+    receipts = pipe.repo.list_receipts()
+    processed = 0
+    categorized_items = 0
+    unknown_items = 0
+    for r in receipts:
+        updated = await run_in_threadpool(pipe.reprocess_saved, r.id)
+        processed += 1
+        for item in updated.line_items:
+            if item.normalization_status == "matched":
+                categorized_items += 1
+            elif item.normalization_status == "unknown":
+                unknown_items += 1
+    return {
+        "processed": processed,
+        "categorized_items": categorized_items,
+        "unknown_items": unknown_items,
+    }
+
+
 @router.get("/api/receipts/{receipt_id}", response_model=ReceiptOut)
 def get_receipt(
     receipt_id: int,

@@ -179,16 +179,40 @@ _SHORTHAND_TOKENS: dict[str, str] = {
     "8pk": "8-pack",
     "16oz": "16-oz",
     "64oz": "64-oz",
+    "sausg": "sausage",
+    "croiss": "croissant",
+    "buter": "butter",
+    "onio": "onion",
+    "yel": "yellow",
+    "tov": "tomatoes",
+    "rav": "ravioli",
+    "spin": "spinach",
+    "vegtbl": "vegetables",
+    "pinea": "pineapple",
+    "curmbs": "crumbs",
+    "mountng": "mounting",
+    "sracha": "sriracha",
+    "sardinesnoil": "sardines",
+    "nusdet": "nuggets",
+    "dumpling": "dumplings",
 }
 
 _RESTAURANT_MENU_PARENTS: tuple[tuple[str, str, str | None, str], ...] = (
     ("cheeseburger", "Burger", "Cheeseburger", "cheeseburger"),
     ("chsb", "Burger", "Cheeseburger", "cheeseburger"),
     ("hamburger", "Burger", "Hamburger", "hamburger"),
+    ("double down", "Burger", "Cheeseburger", "double down"),
     ("burger", "Burger", None, "burger"),
     ("fries", "Sides", "Fries", "fries"),
+    ("fountain drink", "Beverages", "Fountain Drink", "fountain drink"),
+    ("fountain drinks", "Beverages", "Fountain Drink", "fountain drink"),
+    ("drinks", "Beverages", "Fountain Drink", "fountain drink"),
     ("latte", "Beverages", "Coffee", "latte"),
     ("coffee", "Beverages", "Coffee", "coffee"),
+    ("chicken strips", "Chicken", "Chicken Strips", "chicken strips"),
+    ("strips", "Chicken", "Chicken Strips", "chicken strips"),
+    ("nuggets", "Chicken", "Nuggets", "nuggets"),
+    ("sriracha", "Condiments", "Sauce", "sriracha"),
     ("pizza", "Pizza", None, "pizza"),
     ("taco", "Tacos", None, "taco"),
     ("burrito", "Burritos", None, "burrito"),
@@ -331,11 +355,404 @@ SEED_VARIANTS: tuple[SeedVariantSpec, ...] = (
         size_unit="pk",
         aliases=("AA BATT 8PK", "AA BATTERIES 8PK"),
     ),
+    # Produce
+    SeedVariantSpec(
+        canonical_name="watermelon",
+        item_type="grocery",
+        parent_category="Produce",
+        subcategory="Melons",
+        aliases=("WATERMELON", "WATERMELON + PINEA", "WATERMELON & PASSI"),
+    ),
+    SeedVariantSpec(
+        canonical_name="pineapple",
+        item_type="grocery",
+        parent_category="Produce",
+        subcategory="Tropical Fruit",
+        aliases=("PINEAPPLE", "PINEA"),
+    ),
+    SeedVariantSpec(
+        canonical_name="honeydew",
+        item_type="grocery",
+        parent_category="Produce",
+        subcategory="Melons",
+        aliases=("HONEYDEW",),
+    ),
+    SeedVariantSpec(
+        canonical_name="cucumber",
+        item_type="grocery",
+        parent_category="Produce",
+        subcategory="Cucumbers",
+        aliases=("CUCUMBER",),
+    ),
+    SeedVariantSpec(
+        canonical_name="organic cucumber",
+        item_type="grocery",
+        parent_category="Produce",
+        subcategory="Cucumbers",
+        aliases=("ORG CUCUMBER", "ORGANIC CUCUMBER"),
+    ),
+    SeedVariantSpec(
+        canonical_name="mixed peppers",
+        item_type="grocery",
+        parent_category="Produce",
+        subcategory="Peppers",
+        aliases=("MIXED PEPPER", "MIXED PEPPERS"),
+    ),
+    SeedVariantSpec(
+        canonical_name="yellow onions",
+        item_type="grocery",
+        parent_category="Produce",
+        subcategory="Onions",
+        aliases=("YELLOW ONIONS", "YEL ONIO"),
+    ),
+    SeedVariantSpec(
+        canonical_name="organic yellow onions",
+        item_type="grocery",
+        parent_category="Produce",
+        subcategory="Onions",
+        aliases=("ORG YEL ONIO", "ORGANIC YELLOW ONIONS"),
+    ),
+    SeedVariantSpec(
+        canonical_name="organic tomatoes",
+        item_type="grocery",
+        parent_category="Produce",
+        subcategory="Tomatoes",
+        aliases=("ORGANIC TOV", "ORG TOMATOES", "ORGANIC TOMATOES"),
+    ),
+    SeedVariantSpec(
+        canonical_name="mixed vegetables",
+        item_type="grocery",
+        parent_category="Produce",
+        subcategory="Vegetables",
+        aliases=("SHEET VEGTBL", "MIXED VEGETABLES"),
+    ),
+    SeedVariantSpec(
+        canonical_name="avocado",
+        item_type="grocery",
+        parent_category="Produce",
+        subcategory="Avocados",
+        aliases=("AVOCADO", "AVOCADOS"),
+    ),
+    SeedVariantSpec(
+        canonical_name="broccoli",
+        item_type="grocery",
+        parent_category="Produce",
+        subcategory="Vegetables",
+        aliases=("BROCCOLI",),
+    ),
+    SeedVariantSpec(
+        canonical_name="carrots",
+        item_type="grocery",
+        parent_category="Produce",
+        subcategory="Vegetables",
+        aliases=("CARROTS", "ORG CARROTS"),
+    ),
+    SeedVariantSpec(
+        canonical_name="apples",
+        item_type="grocery",
+        parent_category="Produce",
+        subcategory="Apples",
+        aliases=("APPLES", "APPL"),
+    ),
+    SeedVariantSpec(
+        canonical_name="potatoes",
+        item_type="grocery",
+        parent_category="Produce",
+        subcategory="Potatoes",
+        aliases=("POTATOES",),
+    ),
+    SeedVariantSpec(
+        canonical_name="spinach",
+        item_type="grocery",
+        parent_category="Produce",
+        subcategory="Salad Greens",
+        aliases=("SPINACH", "ORG SPINACH"),
+    ),
+    # Meat & Seafood
+    SeedVariantSpec(
+        canonical_name="salmon",
+        item_type="grocery",
+        parent_category="Meat & Seafood",
+        subcategory="Fish",
+        aliases=("SALMON", "RAINCOAST SALMON"),
+    ),
+    SeedVariantSpec(
+        canonical_name="sardines",
+        item_type="grocery",
+        parent_category="Meat & Seafood",
+        subcategory="Fish",
+        aliases=("SARDINES", "SARDINESNOIL"),
+    ),
+    SeedVariantSpec(
+        canonical_name="polish sausage",
+        item_type="grocery",
+        parent_category="Meat & Seafood",
+        subcategory="Sausage",
+        aliases=("POLISH SAUSG", "POLISH SAUSAGE"),
+    ),
+    SeedVariantSpec(
+        canonical_name="chicken drumsticks",
+        item_type="grocery",
+        parent_category="Meat & Seafood",
+        subcategory="Poultry",
+        aliases=("DRUMSTICKS", "CHICKEN DRUMSTICKS"),
+    ),
+    SeedVariantSpec(
+        canonical_name="chicken",
+        item_type="grocery",
+        parent_category="Meat & Seafood",
+        subcategory="Poultry",
+        aliases=("CHICKEN", "CHKN"),
+    ),
+    SeedVariantSpec(
+        canonical_name="ground beef",
+        item_type="grocery",
+        parent_category="Meat & Seafood",
+        subcategory="Beef",
+        aliases=("GROUND BEEF",),
+    ),
+    SeedVariantSpec(
+        canonical_name="bacon",
+        item_type="grocery",
+        parent_category="Meat & Seafood",
+        subcategory="Pork",
+        aliases=("BACON",),
+    ),
+    # Dairy
+    SeedVariantSpec(
+        canonical_name="cheese",
+        item_type="grocery",
+        parent_category="Dairy",
+        subcategory="Cheese",
+        aliases=("FOUR CHEESE", "CHEESE"),
+    ),
+    SeedVariantSpec(
+        canonical_name="yogurt",
+        item_type="grocery",
+        parent_category="Dairy",
+        subcategory="Yogurt",
+        aliases=("YOGURT", "YGRT"),
+    ),
+    SeedVariantSpec(
+        canonical_name="eggs",
+        item_type="grocery",
+        parent_category="Dairy",
+        subcategory="Eggs",
+        aliases=("EGGS",),
+    ),
+    SeedVariantSpec(
+        canonical_name="cream",
+        item_type="grocery",
+        parent_category="Dairy",
+        subcategory="Cream",
+        aliases=("HEAVY CREAM", "CREAM"),
+    ),
+    # Bakery
+    SeedVariantSpec(
+        canonical_name="dinner rolls",
+        item_type="grocery",
+        parent_category="Bakery",
+        subcategory="Rolls",
+        aliases=("DINNER ROLLS", "FRANZ DINNER ROLLS"),
+    ),
+    SeedVariantSpec(
+        canonical_name="butter croissant",
+        item_type="grocery",
+        parent_category="Bakery",
+        subcategory="Pastry",
+        aliases=("BUTER CROISS", "BUTTER CROISSANT"),
+    ),
+    SeedVariantSpec(
+        canonical_name="bread",
+        item_type="grocery",
+        parent_category="Bakery",
+        subcategory="Bread",
+        aliases=("BREAD", "BRD"),
+    ),
+    SeedVariantSpec(
+        canonical_name="bread crumbs",
+        item_type="grocery",
+        parent_category="Bakery",
+        subcategory="Bread Crumbs",
+        aliases=("BREAD CRUMBS", "PANKO BREAD CURMBS-BLUE"),
+    ),
+    SeedVariantSpec(
+        canonical_name="tortillas",
+        item_type="grocery",
+        parent_category="Bakery",
+        subcategory="Tortillas",
+        aliases=("TORTILLAS",),
+    ),
+    # Pantry
+    SeedVariantSpec(
+        canonical_name="jasmine rice",
+        item_type="grocery",
+        parent_category="Pantry",
+        subcategory="Rice & Grains",
+        aliases=("JASMINE RICE", "THAI JASMINE RICE"),
+    ),
+    SeedVariantSpec(
+        canonical_name="rice vinegar",
+        item_type="grocery",
+        parent_category="Pantry",
+        subcategory="Condiments & Vinegar",
+        aliases=("RICE VINEGAR",),
+    ),
+    SeedVariantSpec(
+        canonical_name="soy sauce",
+        item_type="grocery",
+        parent_category="Pantry",
+        subcategory="Condiments & Vinegar",
+        aliases=("SOY SAUCE", "SOY SAUCE-LESS SALT"),
+    ),
+    SeedVariantSpec(
+        canonical_name="mirin seasoning",
+        item_type="grocery",
+        parent_category="Pantry",
+        subcategory="Condiments & Vinegar",
+        aliases=("MIRIN SEASONING", "MIRIN SWEET SEASONING"),
+    ),
+    SeedVariantSpec(
+        canonical_name="sesame seeds",
+        item_type="grocery",
+        parent_category="Pantry",
+        subcategory="Seeds & Nuts",
+        aliases=("SESAME SEEDS", "ROASTED HULLED SESAME"),
+    ),
+    SeedVariantSpec(
+        canonical_name="olive oil",
+        item_type="grocery",
+        parent_category="Pantry",
+        subcategory="Oils",
+        aliases=("OLIVE OIL",),
+    ),
+    SeedVariantSpec(
+        canonical_name="avocado oil",
+        item_type="grocery",
+        parent_category="Pantry",
+        subcategory="Oils",
+        aliases=("AVOCADO OIL",),
+    ),
+    SeedVariantSpec(
+        canonical_name="spinach ravioli",
+        item_type="grocery",
+        parent_category="Pantry",
+        subcategory="Pasta",
+        aliases=("KS SPIN RAV", "SPINACH RAVIOLI"),
+    ),
+    SeedVariantSpec(
+        canonical_name="dumplings",
+        item_type="grocery",
+        parent_category="Pantry",
+        subcategory="Dumplings",
+        aliases=("DUMPLINGS", "VEG/CHICKEN DUMPLING"),
+    ),
+    SeedVariantSpec(
+        canonical_name="sriracha sauce",
+        item_type="grocery",
+        parent_category="Pantry",
+        subcategory="Condiments & Vinegar",
+        aliases=("SRIRACHA", "SRIRACHA SAUCE"),
+    ),
+    # Beverages
+    SeedVariantSpec(
+        canonical_name="kombucha",
+        item_type="grocery",
+        parent_category="Beverages",
+        subcategory="Kombucha",
+        aliases=("KOMBUCHA", "BREW DR", "BREW DR VTY"),
+    ),
+    SeedVariantSpec(
+        canonical_name="fountain drink",
+        item_type="grocery",
+        parent_category="Beverages",
+        subcategory="Soda",
+        aliases=("FOUNTAIN DRINK",),
+    ),
+    SeedVariantSpec(
+        canonical_name="soda",
+        item_type="grocery",
+        parent_category="Beverages",
+        subcategory="Soda",
+        aliases=("SODA",),
+    ),
+    SeedVariantSpec(
+        canonical_name="coffee",
+        item_type="grocery",
+        parent_category="Beverages",
+        subcategory="Coffee",
+        aliases=("COFFEE",),
+    ),
+    SeedVariantSpec(
+        canonical_name="juice",
+        item_type="grocery",
+        parent_category="Beverages",
+        subcategory="Juice",
+        aliases=("JUICE",),
+    ),
+    SeedVariantSpec(
+        canonical_name="sparkling water",
+        item_type="grocery",
+        parent_category="Beverages",
+        subcategory="Water",
+        aliases=("SPARKLING WATER",),
+    ),
+    # Baby & Kids
+    SeedVariantSpec(
+        canonical_name="baby food",
+        item_type="grocery",
+        parent_category="Baby & Kids",
+        subcategory="Baby Food",
+        aliases=("BABY FOOD", "CEREBELLY BABY", "SERENITY KIDS MEAL"),
+    ),
+    # Personal Care
+    SeedVariantSpec(
+        canonical_name="skin cream",
+        item_type="grocery",
+        parent_category="Personal Care",
+        subcategory="Skin Care",
+        aliases=("SKIN CREAM", "CERAVE CREAM"),
+    ),
+    # Household & Hardware
+    SeedVariantSpec(
+        canonical_name="pillow",
+        item_type="grocery",
+        parent_category="Household",
+        subcategory="Bedding",
+        aliases=("PILLOW", "MF PILLOW"),
+    ),
+    SeedVariantSpec(
+        canonical_name="bag fee",
+        item_type="grocery",
+        parent_category="Household",
+        subcategory="Bags & Fees",
+        aliases=(
+            "BAG IT FORWARD",
+            "MP BAG IT FORWARD",
+            "MR BAG IT FORWARD",
+            "BOTTLE DE",
+            "E OR BOTTLE DE",
+        ),
+    ),
+    SeedVariantSpec(
+        canonical_name="mounting tape",
+        item_type="other",
+        parent_category="Household",
+        subcategory="Tape & Adhesives",
+        aliases=("MOUNTNG TAPE", "MOUNTING TAPE"),
+    ),
 )
+
+_SKU_PREFIX_RE = re.compile(r"^\s*(?:[A-Za-z]\s+)?\d{4,9}\s+")
+
+
+def _strip_sku_prefix(text: str) -> str:
+    return _SKU_PREFIX_RE.sub("", text or "")
 
 
 def normalize_shorthand_key(text: str) -> str:
-    cleaned = re.sub(r"[^a-z0-9/]+", " ", (text or "").lower()).strip()
+    stripped = _strip_sku_prefix(text)
+    cleaned = re.sub(r"[^a-z0-9/]+", " ", stripped.lower()).strip()
     return re.sub(r"\s+", " ", cleaned)
 
 
@@ -428,16 +845,23 @@ _SIZE_PATTERNS: tuple[tuple[re.Pattern[str], float | None, str], ...] = (
     (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?gal(?:lons?)?\b", re.I), None, "gal"),
     (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?(?:quarts?|qts?)\b", re.I), None, "qt"),
     (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?(?:pints?|pts?)\b", re.I), None, "pt"),
-    (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?fl\.?\s*oz\b", re.I), None, "fl_oz"),
-    (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?oz\b", re.I), None, "oz"),
-    (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?lbs?\b", re.I), None, "lb"),
+    (re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*[-\s]?fl\.?\s*oz\b", re.I), None, "fl_oz"),
+    (re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*[-\s]?oz\b", re.I), None, "oz"),
+    (re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*[-\s]?lbs?\b", re.I), None, "lb"),
     (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?kgs?\b", re.I), None, "kg"),
     (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?g\b", re.I), None, "g"),
-    (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?mls?\b", re.I), None, "ml"),
+    (re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*[-\s]?mls?\b", re.I), None, "ml"),
     (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?l\b", re.I), None, "l"),
-    (re.compile(r"\b(\d+)\s*[-\s]?(?:cts?|counts?)\b", re.I), None, "ct"),
-    (re.compile(r"\b(\d+)\s*[-\s]?(?:pks?|packs?)\b", re.I), None, "pk"),
+    (re.compile(r"(?<!\d)(\d+)\s*[-\s]?(?:cts?|counts?)\b", re.I), None, "ct"),
+    (re.compile(r"(?<!\d)(\d+)\s*[-\s]?(?:pks?|packs?)\b", re.I), None, "pk"),
 )
+
+
+def _strip_size_tokens(raw_name: str) -> str:
+    text = raw_name or ""
+    for pat, _, _ in _SIZE_PATTERNS:
+        text = pat.sub(" ", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def extract_pack_size(raw_name: str) -> tuple[float | None, str | None]:
@@ -553,6 +977,8 @@ def normalize_line_item(
 
     # 1. Exact store-specific alias lookup first
     alias_variant_id = store_aliases.get((store_key, shorthand_norm))
+    if alias_variant_id is None:
+        alias_variant_id = store_aliases.get(("*", shorthand_norm))
     if alias_variant_id is not None and alias_variant_id in variants_by_id:
         v = variants_by_id[alias_variant_id]
         if item_type != "restaurant" or v.restaurant_scope_key == restaurant_scope_key:
@@ -645,6 +1071,47 @@ def normalize_line_item(
                 confidence=0.9,
                 matched_via="restaurant_menu",
             )
+
+    # 3b. Size-preserving variant creation for sized non-restaurant items
+    if item_type != "restaurant" and size_val is not None and size_unit is not None:
+        base_raw = _strip_size_tokens(raw_name)
+        base_expanded = expand_shorthand(base_raw)
+        unsized_candidates = [
+            c for c in candidates if c.size_value is None and c.size_unit is None
+        ]
+        if base_expanded and unsized_candidates:
+            base_vec = embedder.embed([base_raw])[0]
+            best_unsized: CatalogVariant | None = None
+            best_unsized_score = 0.0
+            for cand in unsized_candidates:
+                emb_sim = (
+                    cosine_similarity(base_vec, cand.embedding) if cand.embedding else 0.0
+                )
+                fuzz_sim = (
+                    fuzz.token_set_ratio(
+                        base_expanded, expand_shorthand(cand.canonical_name)
+                    )
+                    / 100.0
+                )
+                score = max(emb_sim, 0.55 * emb_sim + 0.45 * fuzz_sim)
+                if score > best_unsized_score:
+                    best_unsized_score = score
+                    best_unsized = cand
+            if best_unsized is not None and best_unsized_score >= 0.85:
+                sized_name = f"{size_val:g} {size_unit} {best_unsized.canonical_name}"
+                return NormalizedItemResult(
+                    variant_id=None,
+                    canonical_name=sized_name,
+                    item_type=best_unsized.item_type,
+                    normalization_status="matched",
+                    parent_category=best_unsized.parent_category,
+                    subcategory=best_unsized.subcategory,
+                    restaurant_scope_key=None,
+                    size_value=size_val,
+                    size_unit=size_unit,
+                    confidence=round(min(1.0, best_unsized_score), 4),
+                    matched_via="sized_variant",
+                )
 
     # 4. Unknown preservation: never guess or fabricate a canonical name
     return NormalizedItemResult(

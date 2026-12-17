@@ -471,16 +471,16 @@ class ReceiptPipeline:
                     embedder=self.embedder,
                 )
                 if (
-                    res.matched_via == "restaurant_menu"
+                    res.matched_via in ("restaurant_menu", "sized_variant")
                     and res.variant_id is None
                     and res.canonical_name is not None
                 ):
                     created_var = self.repo.get_or_create_canonical_variant(
                         canonical_name=res.canonical_name,
-                        item_type="restaurant",
+                        item_type=res.item_type,
                         parent_category=res.parent_category,
                         subcategory=res.subcategory,
-                        restaurant_scope_key=restaurant_scope_key,
+                        restaurant_scope_key=res.restaurant_scope_key,
                         size_value=res.size_value,
                         size_unit=res.size_unit,
                         embedder=self.embedder,

@@ -37,8 +37,10 @@ def _build_seed_catalog(
             )
         )
         for alias in spec.aliases:
-            aliases[("winco", normalize_shorthand_key(alias))] = idx
-            aliases[("safeway", normalize_shorthand_key(alias))] = idx
+            norm_alias = normalize_shorthand_key(alias)
+            aliases[("*", norm_alias)] = idx
+            aliases[("winco", norm_alias)] = idx
+            aliases[("safeway", norm_alias)] = idx
     return catalog, aliases
 
 
@@ -291,3 +293,198 @@ def test_store_type_classification_word_boundaries_and_normalize_store_key() -> 
     assert normalize_store_key(
         "Little Big Burger | 122 NW 10th Ave", item_type="restaurant"
     ) == ("little big burger|122 nw 10th ave")
+
+
+def test_sku_prefix_stripping_and_everyday_grocery_retail_taxonomy() -> None:
+    embedder = LocalNgramEmbeddingProvider()
+    catalog, aliases = _build_seed_catalog(embedder)
+
+    grocery_cases = (
+        ("128912 KS ORG BTTR", "costco", "organic butter", "Dairy", "Butter"),
+        (
+            "E 1124028 POLISH SAUSG",
+            "costco",
+            "polish sausage",
+            "Meat & Seafood",
+            "Sausage",
+        ),
+        ("83424 HONEYDEW", "costco", "honeydew", "Produce", "Melons"),
+        ("E 9211 ORG YEL ONIO", "costco", "organic yellow onions", "Produce", "Onions"),
+        ("E 7920 ORGANIC TOV", "costco", "organic tomatoes", "Produce", "Tomatoes"),
+        ("E 1199652 BUTER CROISS", "costco", "butter croissant", "Bakery", "Pastry"),
+        ("E 1684687 SHEET VEGTBL", "costco", "mixed vegetables", "Produce", "Vegetables"),
+        ("6101960 KS SPIN RAV", "costco", "spinach ravioli", "Pantry", "Pasta"),
+        ("180973 SARDINESNOIL", "costco", "sardines", "Meat & Seafood", "Fish"),
+        ("1561475 CERAVE CREAM", "costco", "skin cream", "Personal Care", "Skin Care"),
+        ("E 1507061 BREW DR VTY", "costco", "kombucha", "Beverages", "Kombucha"),
+        ("WATERMELON + PINEA", "new seasons", "watermelon", "Produce", "Melons"),
+        ("RAINCOAST SALMON", "new seasons", "salmon", "Meat & Seafood", "Fish"),
+        ("FRANZ DINNER ROLLS", "new seasons", "dinner rolls", "Bakery", "Rolls"),
+        ("BAG IT FORWARD", "new seasons", "bag fee", "Household", "Bags & Fees"),
+        ("Panko Bread Curmbs-Blue", "cam asia", "bread crumbs", "Bakery", "Bread Crumbs"),
+        ("Veg/Chicken Dumpling", "cam asia", "dumplings", "Pantry", "Dumplings"),
+    )
+    for raw, store, expected_name, expected_parent, expected_sub in grocery_cases:
+        res = normalize_line_item(
+            raw,
+            item_type="grocery",
+            store_key=store,
+            restaurant_scope_key=None,
+            catalog=catalog,
+            store_aliases=aliases,
+            embedder=embedder,
+        )
+        assert res.normalization_status == "matched", f"Failed on {raw}: {res}"
+        assert res.canonical_name == expected_name
+        assert res.parent_category == expected_parent
+        assert res.subcategory == expected_sub
+
+    ace_res = normalize_line_item(
+        'MOUNTNG TAPE 1X60"',
+        item_type="other",
+        store_key="ace",
+        restaurant_scope_key=None,
+        catalog=catalog,
+        store_aliases=aliases,
+        embedder=embedder,
+    )
+    assert ace_res.normalization_status == "matched"
+    assert ace_res.canonical_name == "mounting tape"
+    assert ace_res.parent_category == "Household"
+
+    for opaque in ("E 1411183 WLCXPASTOMG2", "XYZQQQ 999", "BLACK BEANS"):
+        unk = normalize_line_item(
+            opaque,
+            item_type="grocery",
+            store_key="costco",
+            restaurant_scope_key=None,
+            catalog=catalog,
+            store_aliases=aliases,
+            embedder=embedder,
+        )
+        assert unk.normalization_status == "unknown", f"Expected unknown for {opaque}"
+        assert unk.canonical_name is None
+
+
+def test_sized_variant_creation_preserves_distinct_sizes() -> None:
+    embedder = LocalNgramEmbeddingProvider()
+    catalog, aliases = _build_seed_catalog(embedder)
+
+    rice_5 = normalize_line_item(
+        "Thai Jasmine Rice-5lb",
+        item_type="grocery",
+        store_key="cam asia",
+        restaurant_scope_key=None,
+        catalog=catalog,
+        store_aliases=aliases,
+        embedder=embedder,
+    )
+    rice_10 = normalize_line_item(
+        "Thai Jasmine Rice-10lb",
+        item_type="grocery",
+        store_key="cam asia",
+        restaurant_scope_key=None,
+        catalog=catalog,
+        store_aliases=aliases,
+        embedder=embedder,
+    )
+    assert rice_5.normalization_status == "matched"
+    assert rice_5.canonical_name == "5 lb jasmine rice"
+    assert rice_5.parent_category == "Pantry"
+    assert rice_5.subcategory == "Rice & Grains"
+    assert rice_5.size_value == 5.0
+    assert rice_5.size_unit == "lb"
+
+    assert rice_10.normalization_status == "matched"
+    assert rice_10.canonical_name == "10 lb jasmine rice"
+    assert rice_10.canonical_name != rice_5.canonical_name
+
+    vinegar = normalize_line_item(
+        "Rice Vinegar-355ML",
+        item_type="grocery",
+        store_key="cam asia",
+        restaurant_scope_key=None,
+        catalog=catalog,
+        store_aliases=aliases,
+        embedder=embedder,
+    )
+    assert vinegar.canonical_name == "355 ml rice vinegar"
+    assert vinegar.parent_category == "Pantry"
+    assert vinegar.subcategory == "Condiments & Vinegar"
+
+    mirin = normalize_line_item(
+        "Mirin Sweet Seasoning12oz",
+        item_type="grocery",
+        store_key="cam asia",
+        restaurant_scope_key=None,
+        catalog=catalog,
+        store_aliases=aliases,
+        embedder=embedder,
+    )
+    assert mirin.canonical_name == "12 oz mirin seasoning"
+    assert mirin.parent_category == "Pantry"
+
+
+def test_expanded_restaurant_menu_rules_and_platter_unknown() -> None:
+    embedder = LocalNgramEmbeddingProvider()
+    scope = compute_restaurant_scope_key("Chick-fil-A", "100 Main St")
+
+    strips = normalize_line_item(
+        ", Meal-Strips 3ct 8C%",
+        item_type="restaurant",
+        store_key=scope,
+        restaurant_scope_key=scope,
+        catalog=[],
+        store_aliases={},
+        embedder=embedder,
+    )
+    assert strips.canonical_name == "3 ct chicken strips"
+    assert strips.parent_category == "Chicken"
+
+    nuggets = normalize_line_item(
+        "Nusdet?12ct",
+        item_type="restaurant",
+        store_key=scope,
+        restaurant_scope_key=scope,
+        catalog=[],
+        store_aliases={},
+        embedder=embedder,
+    )
+    assert nuggets.canonical_name == "12 ct nuggets"
+    assert nuggets.parent_category == "Chicken"
+
+    sriracha = normalize_line_item(
+        "Sracha",
+        item_type="restaurant",
+        store_key=scope,
+        restaurant_scope_key=scope,
+        catalog=[],
+        store_aliases={},
+        embedder=embedder,
+    )
+    assert sriracha.canonical_name == "sriracha"
+    assert sriracha.parent_category == "Condiments"
+
+    fountain = normalize_line_item(
+        "*Fountain Drinks*",
+        item_type="restaurant",
+        store_key=scope,
+        restaurant_scope_key=scope,
+        catalog=[],
+        store_aliases={},
+        embedder=embedder,
+    )
+    assert fountain.canonical_name == "fountain drink"
+    assert fountain.parent_category == "Beverages"
+
+    platter = normalize_line_item(
+        "CHICKEN PLATTER",
+        item_type="restaurant",
+        store_key=scope,
+        restaurant_scope_key=scope,
+        catalog=[],
+        store_aliases={},
+        embedder=embedder,
+    )
+    assert platter.normalization_status == "unknown"
+    assert platter.canonical_name is None
