@@ -1,7 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { OfflineCaptureQueue, classifyUploadStatus } from "../rana/static/queue.js";
+import {
+  OfflineCaptureQueue,
+  classifyUploadStatus,
+  computeSha256,
+  sha256Fallback,
+} from "../rana/static/queue.js";
 import { planAutoCropSource, validateAutoCropOutput } from "../rana/static/autocrop.js";
+import {
+  escapeHtml,
+  formatBytes,
+  formatMoney,
+  isLikelySupportedImage,
+  statusLabel,
+  summarizeQueueCounts,
+} from "../rana/static/app.js";
 
 class MemoryQueueStore {
   constructor(backingMap = new Map()) {
@@ -432,4 +445,74 @@ test("planAutoCropSource and validateAutoCropOutput preserve tall receipts and r
     validateAutoCropOutput({ srcW: 1800, srcH: 2400, outW: 1790, outH: 2380 }),
     false
   );
+});
+
+test("sha256Fallback matches NIST vectors and WebCrypto computeSha256", async () => {
+  const enc = new TextEncoder();
+  const vectors = [
+    [
+      "",
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    ],
+    [
+      "abc",
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    ],
+    [
+      "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".repeat(2),
+      null,
+    ],
+  ];
+
+  for (const [input, expectedHex] of vectors) {
+    const bytes = enc.encode(input);
+    const fallbackHex = sha256Fallback(bytes);
+    const webCryptoHex = await computeSha256(bytes);
+    assert.equal(fallbackHex, webCryptoHex);
+    if (expectedHex !== null) {
+      assert.equal(fallbackHex, expectedHex);
+    }
+  }
+});
+
+test("app.js pure helpers handle edge cases and canonical status tables", () => {
+  assert.equal(formatMoney(null), "—");
+  assert.equal(formatMoney(undefined), "—");
+  assert.equal(formatMoney(""), "—");
+  assert.equal(formatMoney("   "), "—");
+  assert.equal(formatMoney(false), "—");
+  assert.equal(formatMoney(true), "—");
+  assert.equal(formatMoney(Infinity), "—");
+  assert.equal(formatMoney(-Infinity), "—");
+  assert.equal(formatMoney(NaN), "—");
+  assert.equal(formatMoney(0), "$0.00");
+  assert.equal(formatMoney("12.5"), "$12.50");
+
+  assert.deepEqual(
+    summarizeQueueCounts([
+      { status: "pending" },
+      { status: "pending" },
+      { status: "failed" },
+      { status: "unknown" },
+    ]),
+    { pending: 2, uploading: 0, retrying: 0, failed: 1, synced: 0 }
+  );
+
+  assert.equal(statusLabel("ok"), "OK");
+  assert.equal(statusLabel("partial"), "Partial");
+  assert.equal(statusLabel("unreadable"), "Unreadable");
+  assert.equal(statusLabel(""), "Unknown");
+
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatBytes(512), "512 B");
+  assert.equal(formatBytes(2048), "2.0 KB");
+  assert.equal(formatBytes(2 * 1024 * 1024), "2.00 MB");
+
+  assert.equal(escapeHtml(`<a href="x">'&'</a>`), "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;");
+
+  assert.equal(isLikelySupportedImage({ type: "image/jpeg", name: "a.bin" }), true);
+  assert.equal(isLikelySupportedImage({ type: "image/png", name: "a.bin" }), true);
+  assert.equal(isLikelySupportedImage({ type: "", name: "receipt.JPG" }), true);
+  assert.equal(isLikelySupportedImage({ type: "application/pdf", name: "r.pdf" }), false);
+  assert.equal(isLikelySupportedImage(null), false);
 });

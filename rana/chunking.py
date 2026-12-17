@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from PIL import Image
@@ -59,6 +60,38 @@ def _encode_png(img: Image.Image) -> bytes:
     return buf.getvalue()
 
 
+def plan_chunk_ranges(
+    width: int,
+    height: int,
+    find_split: Callable[[int], int] = lambda y: y,
+    *,
+    height_threshold: int = 1700,
+    aspect_threshold: float = 2.2,
+    target_height: int = 950,
+    overlap: int = 140,
+) -> tuple[tuple[int, int], ...]:
+    """Compute overlapping (y_start, y_end) pixel ranges for a receipt image."""
+    if not should_chunk(width, height, height_threshold, aspect_threshold):
+        return ((0, height),)
+
+    splits = [0]
+    cursor = target_height
+    while cursor < height - max(overlap, target_height // 3):
+        split_y = find_split(cursor)
+        if split_y <= splits[-1] + overlap:
+            split_y = min(height, cursor)
+        splits.append(split_y)
+        cursor = split_y + target_height
+    splits.append(height)
+
+    ranges: list[tuple[int, int]] = []
+    for idx in range(len(splits) - 1):
+        y_start = 0 if idx == 0 else max(0, splits[idx] - overlap // 2)
+        y_end = height if idx == len(splits) - 2 else min(height, splits[idx + 1] + overlap // 2)
+        ranges.append((y_start, y_end))
+    return tuple(ranges)
+
+
 def slice_receipt_image(
     image_bytes: bytes,
     *,
@@ -86,31 +119,25 @@ def slice_receipt_image(
                 ]
 
             gray = img.convert("L")
-            splits = [0]
-            cursor = target_height
-            while cursor < height - max(overlap, target_height // 3):
-                split_y = _find_whitespace_split(gray, cursor, window=80)
-                if split_y <= splits[-1] + overlap:
-                    split_y = min(height, cursor)
-                splits.append(split_y)
-                cursor = split_y + target_height
-            splits.append(height)
-
-            chunks: list[ImageChunk] = []
-            for idx in range(len(splits) - 1):
-                y_start = 0 if idx == 0 else max(0, splits[idx] - overlap // 2)
-                y_end = height if idx == len(splits) - 2 else min(height, splits[idx + 1] + overlap // 2)
-                crop = img.crop((0, y_start, width, y_end))
-                chunks.append(
-                    ImageChunk(
-                        index=idx,
-                        y_start=y_start,
-                        y_end=y_end,
-                        image_bytes=_encode_png(crop),
-                        mime_type="image/png",
-                    )
+            ranges = plan_chunk_ranges(
+                width,
+                height,
+                find_split=lambda y: _find_whitespace_split(gray, y, window=80),
+                height_threshold=height_threshold,
+                aspect_threshold=aspect_threshold,
+                target_height=target_height,
+                overlap=overlap,
+            )
+            return [
+                ImageChunk(
+                    index=idx,
+                    y_start=y_start,
+                    y_end=y_end,
+                    image_bytes=_encode_png(img.crop((0, y_start, width, y_end))),
+                    mime_type="image/png",
                 )
-            return chunks
+                for idx, (y_start, y_end) in enumerate(ranges)
+            ]
     except Exception:
         # Fallback cleanly to a single full-image chunk so the pipeline never loses the receipt.
         return [ImageChunk(index=0, y_start=0, y_end=0, image_bytes=image_bytes, mime_type=mime_type)]

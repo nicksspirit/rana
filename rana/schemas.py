@@ -11,23 +11,26 @@ ReceiptStatus = Literal["ok", "unreadable", "partial"]
 HighlightKind = Literal["merchant", "address", "date", "item", "tax", "total", "text"]
 
 
+_AMOUNT_STR_RE = re.compile(r"^([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s+[A-Za-z]{1,3})?$")
+
+
 def as_number(value: Any) -> float | None:
     """Parse a float from a number or currency/flag string like '$10.15 FS'."""
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, (int, float)):
-        val = float(value)
-        return val if math.isfinite(val) else None
-    if isinstance(value, str):
-        cleaned = value.replace("$", "").replace(",", "").strip()
-        match = re.match(r"^([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s+[A-Za-z]{1,3})?$", cleaned)
-        if match:
-            try:
-                val = float(match.group(1))
-                return val if math.isfinite(val) else None
-            except ValueError:
+    match value:
+        case bool() | None:
+            return None
+        case int() | float():
+            val = float(value)
+            return val if math.isfinite(val) else None
+        case str():
+            cleaned = value.replace("$", "").replace(",", "").strip()
+            m = _AMOUNT_STR_RE.match(cleaned)
+            if not m:
                 return None
-    return None
+            val = float(m.group(1))
+            return val if math.isfinite(val) else None
+        case _:
+            return None
 
 
 def _normalize_card_last4(value: Any) -> str | None:
@@ -107,6 +110,10 @@ class ReceiptOut(BaseModel):
     chunks: list[ChunkRecord] = Field(default_factory=list)
     created_at: str
     updated_at: str
+
+    def to_extraction(self) -> ReceiptExtraction:
+        data = {k: getattr(self, k) for k in ReceiptExtraction.model_fields if k != "readable"}
+        return ReceiptExtraction(**data, readable=self.status != "unreadable")
 
 
 class HighlightBox(BaseModel):

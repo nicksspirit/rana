@@ -55,6 +55,28 @@ class _ProcessedImage:
     chunks: tuple[ChunkRecord, ...] = ()
 
 
+def resolve_enrichment_result(
+    existing: ReceiptOut,
+    processed: _ProcessedImage,
+) -> _ProcessedImage:
+    """Preserve an existing good extraction when a cloud enrichment attempt falls back."""
+    if (
+        processed.fallback_from is not None
+        and existing.status == "ok"
+        and existing.provider != processed.provider
+    ):
+        return _ProcessedImage(
+            status=existing.status,
+            unreadable_reason=existing.unreadable_reason,
+            provider=existing.provider,
+            fallback_from=processed.fallback_from,
+            enrichment_error=processed.enrichment_error,
+            extraction=existing.to_extraction(),
+            chunks=tuple(existing.chunks),
+        )
+    return processed
+
+
 _WORKING_MAX_WIDTH = 1400
 
 
@@ -562,46 +584,18 @@ class ReceiptPipeline:
 
         image_bytes = img_file.read_bytes()
         processed = self._process_image(image_bytes, existing.mime_type, provider)
-        if (
-            processed.fallback_from is not None
-            and existing.status == "ok"
-            and existing.provider != processed.provider
-        ):
-            updated = self.repo.update_receipt_enrichment(
-                receipt_id,
-                status=existing.status,
-                unreadable_reason=existing.unreadable_reason,
-                provider=existing.provider,
-                fallback_from=processed.fallback_from,
-                enrichment_error=processed.enrichment_error,
-                extraction=ReceiptExtraction(
-                    raw_text=existing.raw_text,
-                    merchant=existing.merchant,
-                    address=existing.address,
-                    receipt_date=existing.receipt_date,
-                    subtotal=existing.subtotal,
-                    tax=existing.tax,
-                    fees=existing.fees,
-                    total=existing.total,
-                    card_last4=existing.card_last4,
-                    line_items=existing.line_items,
-                    readable=True,
-                ),
-                chunks=existing.chunks,
-                expected_sha256=existing.image_sha256,
-            )
-        else:
-            updated = self.repo.update_receipt_enrichment(
-                receipt_id,
-                status=processed.status,
-                unreadable_reason=processed.unreadable_reason,
-                provider=processed.provider,
-                fallback_from=processed.fallback_from,
-                enrichment_error=processed.enrichment_error,
-                extraction=processed.extraction,
-                chunks=processed.chunks,
-                expected_sha256=existing.image_sha256,
-            )
+        target = resolve_enrichment_result(existing, processed)
+        updated = self.repo.update_receipt_enrichment(
+            receipt_id,
+            status=target.status,
+            unreadable_reason=target.unreadable_reason,
+            provider=target.provider,
+            fallback_from=target.fallback_from,
+            enrichment_error=target.enrichment_error,
+            extraction=target.extraction,
+            chunks=target.chunks,
+            expected_sha256=existing.image_sha256,
+        )
         if updated is None:
             current = self.repo.get(receipt_id)
             if current is None:

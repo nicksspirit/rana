@@ -1,4 +1,4 @@
-const CACHE_NAME = "rana-shell-v4";
+const CACHE_NAME = "rana-shell-v5";
 const APP_SHELL = [
   "/",
   "/manifest.webmanifest",
@@ -28,6 +28,16 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+async function fetchWithTimeout(request, timeoutMs = 3500) {
+  const controller = new AbortController();
+  const timerId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(request, { signal: controller.signal });
+  } finally {
+    clearTimeout(timerId);
+  }
+}
+
 self.addEventListener("fetch", (event) => {
   const { request } = event;
   if (request.method !== "GET") return;
@@ -40,52 +50,22 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-async function fetchWithTimeout(request, timeoutMs = 3500) {
-  const controller = new AbortController();
-  const timerId = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(request, { signal: controller.signal });
-  } finally {
-    clearTimeout(timerId);
-  }
-}
-
-  // Navigation requests: network-first with lie-fi timeout, falling back to cached app shell "/".
-  if (request.mode === "navigate") {
-    event.respondWith(
-      fetchWithTimeout(request, 3500)
-        .then(async (response) => {
-          if (response.ok) {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put("/", copy));
-            return response;
-          }
-          if (response.status >= 500) {
-            const cached = await caches.match("/");
-            if (cached) return cached;
-          }
-          return response;
-        })
-        .catch(() => caches.match("/").then((cached) => cached || Response.error()))
-    );
-    return;
-  }
-
-  // Static assets (JS/CSS/HTML/icons): network-first with lie-fi timeout, falling back to cache.
+  // Navigation falls back to cached app shell "/"; static assets fall back to their own request.
+  const cacheKey = request.mode === "navigate" ? "/" : request;
   event.respondWith(
     fetchWithTimeout(request, 3500)
       .then(async (response) => {
         if (response.ok) {
           const copy = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy));
           return response;
         }
         if (response.status >= 500) {
-          const cached = await caches.match(request);
+          const cached = await caches.match(cacheKey);
           if (cached) return cached;
         }
         return response;
       })
-      .catch(() => caches.match(request).then((cached) => cached || Response.error()))
+      .catch(() => caches.match(cacheKey).then((cached) => cached || Response.error()))
   );
 });

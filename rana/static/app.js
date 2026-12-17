@@ -39,37 +39,54 @@ let detailActionBusy = false;
 
 const highlightsCache = new Map();
 
-const els = {
-  networkPill: document.getElementById("network-pill"),
-  networkLabel: document.getElementById("network-label"),
-  installBtn: document.getElementById("install-btn"),
-  providerSelect: document.getElementById("provider-select"),
-  autocropToggle: document.getElementById("autocrop-toggle"),
-  toastBanner: document.getElementById("toast-banner"),
-  captureDropzone: document.getElementById("capture-dropzone"),
-  snapBtn: document.getElementById("snap-btn"),
-  chooseBtn: document.getElementById("choose-btn"),
-  cameraInput: document.getElementById("camera-input"),
-  fileInput: document.getElementById("file-input"),
-  syncNowBtn: document.getElementById("sync-now-btn"),
-  clearSyncedBtn: document.getElementById("clear-synced-btn"),
-  queueSummary: document.getElementById("queue-summary"),
-  queueList: document.getElementById("queue-list"),
-  queueEmpty: document.getElementById("queue-empty"),
-  receiptsCount: document.getElementById("receipts-count"),
-  receiptsList: document.getElementById("receipts-list"),
-  receiptsEmpty: document.getElementById("receipts-empty"),
-  filterTabs: Array.from(document.querySelectorAll(".filter-tabs .filter-tab")),
-  detailModal: document.getElementById("detail-modal"),
-  detailTitle: document.getElementById("detail-title"),
-  detailStatusBadge: document.getElementById("detail-status-badge"),
-  detailBody: document.getElementById("detail-body"),
-  modalCloseBtn: document.getElementById("modal-close-btn"),
-  retakeCameraInput: document.getElementById("retake-camera-input"),
-  retakeFileInput: document.getElementById("retake-file-input"),
+const RECEIPT_STATUS_LABELS = {
+  ok: "OK",
+  partial: "Partial",
+  unreadable: "Unreadable",
 };
 
-function escapeHtml(value) {
+const QUEUE_STATUS_SPECS = [
+  ["pending", "Pending"],
+  ["uploading", "Uploading"],
+  ["retrying", "Retrying"],
+  ["failed", "Failed"],
+  ["synced", "Synced"],
+];
+
+const els =
+  typeof document !== "undefined"
+    ? {
+        networkPill: document.getElementById("network-pill"),
+        networkLabel: document.getElementById("network-label"),
+        installBtn: document.getElementById("install-btn"),
+        providerSelect: document.getElementById("provider-select"),
+        autocropToggle: document.getElementById("autocrop-toggle"),
+        toastBanner: document.getElementById("toast-banner"),
+        captureDropzone: document.getElementById("capture-dropzone"),
+        snapBtn: document.getElementById("snap-btn"),
+        chooseBtn: document.getElementById("choose-btn"),
+        cameraInput: document.getElementById("camera-input"),
+        fileInput: document.getElementById("file-input"),
+        syncNowBtn: document.getElementById("sync-now-btn"),
+        clearSyncedBtn: document.getElementById("clear-synced-btn"),
+        queueSummary: document.getElementById("queue-summary"),
+        queueList: document.getElementById("queue-list"),
+        queueEmpty: document.getElementById("queue-empty"),
+        receiptsCount: document.getElementById("receipts-count"),
+        receiptsList: document.getElementById("receipts-list"),
+        receiptsEmpty: document.getElementById("receipts-empty"),
+        filterTabs: Array.from(document.querySelectorAll(".filter-tabs .filter-tab")),
+        detailModal: document.getElementById("detail-modal"),
+        detailTitle: document.getElementById("detail-title"),
+        detailStatusBadge: document.getElementById("detail-status-badge"),
+        detailBody: document.getElementById("detail-body"),
+        modalCloseBtn: document.getElementById("modal-close-btn"),
+        retakeCameraInput: document.getElementById("retake-camera-input"),
+        retakeFileInput: document.getElementById("retake-file-input"),
+      }
+    : {};
+
+export function escapeHtml(value) {
   return String(value ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -78,25 +95,37 @@ function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
-function formatMoney(value) {
-  if (value === null || value === undefined || Number.isNaN(Number(value))) {
+export function formatMoney(value) {
+  if (value === null || value === undefined || typeof value === "boolean") {
     return "—";
   }
-  return `$${Number(value).toFixed(2)}`;
+  if (typeof value === "string" && value.trim() === "") {
+    return "—";
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num)) {
+    return "—";
+  }
+  return `$${num.toFixed(2)}`;
 }
 
-function formatBytes(bytes) {
+export function formatBytes(bytes) {
   if (!bytes) return "0 B";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function statusLabel(status) {
-  if (status === "ok") return "OK";
-  if (status === "partial") return "Partial";
-  if (status === "unreadable") return "Unreadable";
-  return status || "Unknown";
+export function statusLabel(status) {
+  return RECEIPT_STATUS_LABELS[status] || status || "Unknown";
+}
+
+export function summarizeQueueCounts(items) {
+  const counts = Object.fromEntries(QUEUE_STATUS_SPECS.map(([status]) => [status, 0]));
+  for (const item of items || []) {
+    if (counts[item?.status] !== undefined) counts[item.status] += 1;
+  }
+  return counts;
 }
 
 function isAutoCropEnabled() {
@@ -142,7 +171,8 @@ function updateNetworkStatus() {
   els.networkLabel.textContent = online ? "Online" : "Offline";
 }
 
-function isLikelySupportedImage(file) {
+export function isLikelySupportedImage(file) {
+  if (!file) return false;
   if (file.type === "image/jpeg" || file.type === "image/jpg" || file.type === "image/png") return true;
   if (!file.type && /\.(jpe?g|png)$/i.test(file.name || "")) return true;
   return false;
@@ -219,22 +249,13 @@ async function handleFiles(fileList) {
 }
 
 function renderQueue(items) {
-  const counts = { pending: 0, uploading: 0, retrying: 0, failed: 0, synced: 0 };
-  for (const item of items) {
-    if (counts[item.status] !== undefined) counts[item.status] += 1;
-  }
+  const counts = summarizeQueueCounts(items);
 
-  const tags = [
-    ["Pending", counts.pending, "pending"],
-    ["Uploading", counts.uploading, "uploading"],
-    ["Retrying", counts.retrying, "retrying"],
-    ["Failed", counts.failed, "failed"],
-    ["Synced", counts.synced, "synced"],
-  ]
-    .filter(([, count]) => count > 0)
+  const tags = QUEUE_STATUS_SPECS
+    .filter(([status]) => counts[status] > 0)
     .map(
-      ([label, count, cls]) =>
-        `<span class="tag tag-${cls}">${escapeHtml(label)} <span class="mono">${count}</span></span>`
+      ([status, label]) =>
+        `<span class="tag tag-${status}">${escapeHtml(label)} <span class="mono">${counts[status]}</span></span>`
     );
 
   els.queueSummary.innerHTML = tags.join("");
@@ -993,4 +1014,6 @@ async function init() {
   }
 }
 
-void init();
+if (typeof document !== "undefined") {
+  void init();
+}

@@ -27,19 +27,24 @@ _CARD_LABEL_NUM_RE = re.compile(
 )
 
 
+# (pattern, keep_prefix_group): when set, group N is preserved (e.g. "VISA ****1234" -> "VISA").
+_PII_RULES: tuple[tuple[re.Pattern[str], int | None], ...] = (
+    (_PHONE_RE, None),
+    (_LOYALTY_LINE_RE, None),
+    (_CARD_LABEL_NUM_RE, 1),
+    (_CARD_MASK_RE, None),
+)
+_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+
+
 def find_pii_spans(line_text: str) -> tuple[tuple[int, int], ...]:
     """Return (start, end) character spans of PII within a single line."""
     if not line_text:
         return ()
     spans: list[tuple[int, int]] = []
-    for m in _PHONE_RE.finditer(line_text):
-        spans.append((m.start(), m.end()))
-    for m in _LOYALTY_LINE_RE.finditer(line_text):
-        spans.append((m.start(), m.end()))
-    for m in _CARD_LABEL_NUM_RE.finditer(line_text):
-        spans.append((m.end(1), m.end()))
-    for m in _CARD_MASK_RE.finditer(line_text):
-        spans.append((m.start(), m.end()))
+    for regex, group in _PII_RULES:
+        for m in regex.finditer(line_text):
+            spans.append((m.end(group) if group is not None else m.start(), m.end()))
     return tuple(spans)
 
 
@@ -47,14 +52,16 @@ def strip_pii_text(text: str) -> str:
     """Remove phone numbers, loyalty/rewards IDs, and card number strings from text."""
     if not text:
         return text
-    cleaned = _PHONE_RE.sub("", text)
-    cleaned = _LOYALTY_LINE_RE.sub("", cleaned)
-    cleaned = _CARD_LABEL_NUM_RE.sub(lambda m: m.group(1), cleaned)
-    cleaned = _CARD_MASK_RE.sub("", cleaned)
+    cleaned = text
+    for regex, group in _PII_RULES:
+        if group is not None:
+            cleaned = regex.sub(lambda m, g=group: m.group(g), cleaned)
+        else:
+            cleaned = regex.sub("", cleaned)
 
     lines = []
     for line in cleaned.splitlines():
-        normalized = re.sub(r"[ \t]{2,}", " ", line).strip()
+        normalized = _MULTI_SPACE_RE.sub(" ", line).strip()
         if normalized:
             lines.append(normalized)
     return "\n".join(lines)

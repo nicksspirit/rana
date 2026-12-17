@@ -13,7 +13,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 from PIL import Image
 from pydantic_ai import Agent, BinaryContent, ModelRetry, PromptedOutput, UsageLimits
 
-from rana.config import Settings
+from rana.config import LOCAL_PROVIDER_NAME, Settings
 from rana.parser import parse_receipt_text
 from rana.schemas import ReceiptExtraction, normalize_extraction_dict
 
@@ -42,6 +42,45 @@ class ProviderRunResult:
     provider_used: str
     fallback_from: str | None = None
     enrichment_error: str | None = None
+
+
+@dataclass(frozen=True)
+class ProviderRoutePlan:
+    provider_name: str
+    fallback_from: str | None = None
+    enrichment_error: str | None = None
+
+
+def plan_provider_route(
+    requested_provider: str | None,
+    *,
+    default_provider: str,
+    enrichment_enabled: bool,
+    target_status: tuple[bool, str] | None,
+) -> ProviderRoutePlan:
+    target = requested_provider or default_provider
+    if target == LOCAL_PROVIDER_NAME:
+        return ProviderRoutePlan(provider_name=LOCAL_PROVIDER_NAME)
+    if requested_provider is None and not enrichment_enabled:
+        return ProviderRoutePlan(
+            provider_name=LOCAL_PROVIDER_NAME,
+            fallback_from=target,
+            enrichment_error="Cloud enrichment disabled; used offline baseline",
+        )
+    if target_status is None:
+        return ProviderRoutePlan(
+            provider_name=LOCAL_PROVIDER_NAME,
+            fallback_from=target,
+            enrichment_error=f"Unknown provider {target!r}",
+        )
+    configured, detail = target_status
+    if not configured:
+        return ProviderRoutePlan(
+            provider_name=LOCAL_PROVIDER_NAME,
+            fallback_from=target,
+            enrichment_error=f"{target} not configured: {detail}",
+        )
+    return ProviderRoutePlan(provider_name=target)
 
 
 _VISION_PROMPT = (
@@ -317,13 +356,13 @@ class ProviderRegistry:
         self,
         providers: dict[str, ReceiptProvider] | None = None,
         *,
-        default_provider_name: str = "ocria-nano",
+        default_provider_name: str = LOCAL_PROVIDER_NAME,
         enrichment_enabled: bool = False,
         default_timeout_s: float = 30.0,
     ) -> None:
         self.providers: dict[str, ReceiptProvider] = dict(providers or {})
-        if "ocria-nano" not in self.providers:
-            self.providers["ocria-nano"] = OcriaNanoProvider()
+        if LOCAL_PROVIDER_NAME not in self.providers:
+            self.providers[LOCAL_PROVIDER_NAME] = OcriaNanoProvider()
         self.default_provider_name = default_provider_name
         self.enrichment_enabled = enrichment_enabled
         self.default_timeout_s = default_timeout_s
@@ -331,17 +370,17 @@ class ProviderRegistry:
     @classmethod
     def from_settings(cls, settings: Settings) -> ProviderRegistry:
         providers: dict[str, ReceiptProvider] = {
-            "ocria-nano": OcriaNanoProvider(),
+            LOCAL_PROVIDER_NAME: OcriaNanoProvider(),
             "ollama-cloud": OllamaCloudProvider(model=settings.ollama_cloud_model),
             "mistral-ocr": MistralOcrProvider(model=settings.mistral_ocr_model),
             "gemini": PydanticAIVisionProvider(
                 "gemini",
-                os.getenv("RANA_GEMINI_MODEL", "google:gemini-2.5-flash"),
+                settings.gemini_model,
                 api_key_envs=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
             ),
             "claude": PydanticAIVisionProvider(
                 "claude",
-                os.getenv("RANA_CLAUDE_MODEL", "anthropic:claude-haiku-4-5"),
+                settings.claude_model,
                 api_key_envs=("ANTHROPIC_API_KEY",),
             ),
             "pydantic-ai": PydanticAIVisionProvider("pydantic-ai", settings.pydantic_ai_model),
@@ -399,34 +438,30 @@ class ProviderRegistry:
     ) -> ProviderRunResult:
         target = requested_provider or self.default_provider_name
         eff_timeout = timeout_s if timeout_s is not None else self.default_timeout_s
-        local_provider = self.providers["ocria-nano"]
-
-        if target == "ocria-nano":
-            ext = local_provider.extract(image_bytes, mime_type, timeout_s=eff_timeout)
-            return ProviderRunResult(extraction=ext, provider_used="ocria-nano")
-
         prov = self.providers.get(target)
-        err_msg: str | None = None
+        plan = plan_provider_route(
+            requested_provider,
+            default_provider=self.default_provider_name,
+            enrichment_enabled=self.enrichment_enabled,
+            target_status=prov.status() if prov is not None else None,
+        )
 
-        if requested_provider is None and not self.enrichment_enabled:
-            err_msg = "Cloud enrichment disabled; used offline baseline"
-        elif prov is None:
-            err_msg = f"Unknown provider {target!r}"
-        else:
-            configured, detail = prov.status()
-            if not configured:
-                err_msg = f"{target} not configured: {detail}"
-            else:
-                try:
-                    ext = self._run_with_timeout(prov, image_bytes, mime_type, eff_timeout)
-                    return ProviderRunResult(extraction=ext, provider_used=target)
-                except Exception as exc:
-                    err_msg = str(exc)[:240] or exc.__class__.__name__
+        if plan.provider_name != LOCAL_PROVIDER_NAME and prov is not None:
+            try:
+                ext = self._run_with_timeout(prov, image_bytes, mime_type, eff_timeout)
+                return ProviderRunResult(extraction=ext, provider_used=plan.provider_name)
+            except Exception as exc:
+                plan = ProviderRoutePlan(
+                    provider_name=LOCAL_PROVIDER_NAME,
+                    fallback_from=target,
+                    enrichment_error=str(exc)[:240] or exc.__class__.__name__,
+                )
 
+        local_provider = self.providers[LOCAL_PROVIDER_NAME]
         ext = local_provider.extract(image_bytes, mime_type, timeout_s=eff_timeout)
         return ProviderRunResult(
             extraction=ext,
-            provider_used="ocria-nano",
-            fallback_from=target,
-            enrichment_error=err_msg,
+            provider_used=LOCAL_PROVIDER_NAME,
+            fallback_from=plan.fallback_from,
+            enrichment_error=plan.enrichment_error,
         )

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import math
+from pathlib import Path
+
 import pytest
 
-from rana.chunking import dedupe_chunk_items, should_chunk
+from rana.chunking import dedupe_chunk_items, plan_chunk_ranges, should_chunk
+from rana.config import LOCAL_PROVIDER_NAME, Settings, parse_settings
 from rana.parser import (
     _extract_address,
     _extract_merchant,
@@ -11,9 +15,33 @@ from rana.parser import (
     osa_distance,
     parse_receipt_text,
 )
-from rana.pipeline import build_highlight_boxes, merge_chunk_extractions
-from rana.sanitize import strip_pii_text
-from rana.schemas import ChunkRecord, LineItem, ReceiptExtraction, ReceiptOut, as_number
+from rana.pipeline import (
+    _ProcessedImage,
+    build_highlight_boxes,
+    merge_chunk_extractions,
+    resolve_enrichment_result,
+)
+from rana.providers import (
+    ProviderRoutePlan,
+    _parse_json_reply,
+    _strict_schema_for_mistral,
+    plan_provider_route,
+)
+from rana.quality import (
+    ImageQualityMetrics,
+    assess_extraction_readability,
+    evaluate_image_metrics,
+)
+from rana.sanitize import find_pii_spans, strip_pii_text
+from rana.schemas import (
+    ChunkRecord,
+    LineItem,
+    ReceiptExtraction,
+    ReceiptOut,
+    as_number,
+    normalize_extraction_dict,
+)
+from rana.storage import summarize_chunk_counts
 from tests.conftest import StubProvider, make_blank_image, make_readable_image
 
 
@@ -441,3 +469,324 @@ def test_extract_address_chick_fil_a_city_state_fallback() -> None:
 
 def test_extract_address_non_address_lines_return_none() -> None:
     assert _extract_address(["PPR, BELL GRN 1.99", "DRIVE THRU"]) is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (True, None),
+        (False, None),
+        (None, None),
+        (42, 42.0),
+        (3.5, 3.5),
+        (math.inf, None),
+        (-math.inf, None),
+        (math.nan, None),
+        (".75", 0.75),
+        ("-12.50 T", -12.5),
+        ("$1,234.56 FS", 1234.56),
+        ("not-a-number", None),
+    ],
+)
+def test_as_number_edge_cases(raw: object, expected: float | None) -> None:
+    assert as_number(raw) == expected
+
+
+def test_normalize_extraction_dict_aliases_and_filtering() -> None:
+    normalized = normalize_extraction_dict(
+        {
+            "date": "2025-03-15",
+            "lineItems": [
+                {"item_name": "APPLES", "final_price": "$3.50 T", "qty": "2"},
+                {"description": "BREAD", "amount": "4.25", "unit": "ea"},
+                {"item_name": "", "final_price": 1.00},
+            ],
+            "products": [{"item_name": "IGNORED"}],
+            "total": "$7.75",
+            "card_last4": "VISA ****9876",
+            "raw_text": None,
+        }
+    )
+    assert normalized["receipt_date"] == "2025-03-15"
+    assert [i["name"] for i in normalized["line_items"]] == ["APPLES", "BREAD"]
+    assert normalized["line_items"][0]["price"] == 3.5
+    assert normalized["line_items"][0]["quantity"] == 2.0
+    assert normalized["line_items"][1]["price"] == 4.25
+    assert normalized["total"] == 7.75
+    assert normalized["card_last4"] == "9876"
+    assert normalized["raw_text"] == ""
+
+
+def test_parse_json_reply_and_strict_schema_for_mistral() -> None:
+    assert _parse_json_reply('```json\n{"merchant": "ACME", "total": 12.5}\n```') == {
+        "merchant": "ACME",
+        "total": 12.5,
+    }
+    assert _parse_json_reply('Here is the JSON: {"merchant": "ACME"} done.') == {
+        "merchant": "ACME"
+    }
+    with pytest.raises(ValueError, match="Expected JSON object"):
+        _parse_json_reply("[1, 2, 3]")
+
+    schema = _strict_schema_for_mistral()
+    assert "raw_text" not in schema["properties"]
+    assert "raw_text" not in schema.get("required", [])
+    assert schema["additionalProperties"] is False
+
+
+def test_parse_settings_defaults_and_blank_env_strings() -> None:
+    defaults = parse_settings({})
+    assert defaults == Settings()
+
+    parsed = parse_settings(
+        {
+            "RANA_DB_PATH": "  ",
+            "RANA_PROVIDER_TIMEOUT_S": "",
+            "RANA_ENRICHMENT_ENABLED": "YES",
+            "RANA_GEMINI_MODEL": "google:gemini-2.5-pro",
+            "RANA_CLAUDE_MODEL": "anthropic:claude-sonnet-4",
+            "RANA_PYDANTIC_AI_MODEL": "  ",
+        }
+    )
+    assert parsed.db_path == Path("data/rana.db")
+    assert parsed.provider_timeout_s == 30.0
+    assert parsed.enrichment_enabled is True
+    assert parsed.gemini_model == "google:gemini-2.5-pro"
+    assert parsed.claude_model == "anthropic:claude-sonnet-4"
+    assert parsed.pydantic_ai_model is None
+
+
+@pytest.mark.parametrize(
+    ("requested", "default_provider", "enrichment_enabled", "target_status", "expected"),
+    [
+        (
+            None,
+            LOCAL_PROVIDER_NAME,
+            False,
+            (True, "local"),
+            ProviderRoutePlan(provider_name=LOCAL_PROVIDER_NAME),
+        ),
+        (
+            LOCAL_PROVIDER_NAME,
+            "gemini",
+            False,
+            (True, "local"),
+            ProviderRoutePlan(provider_name=LOCAL_PROVIDER_NAME),
+        ),
+        (
+            None,
+            "gemini",
+            False,
+            (True, "ok"),
+            ProviderRoutePlan(
+                provider_name=LOCAL_PROVIDER_NAME,
+                fallback_from="gemini",
+                enrichment_error="Cloud enrichment disabled; used offline baseline",
+            ),
+        ),
+        (
+            "bogus",
+            LOCAL_PROVIDER_NAME,
+            True,
+            None,
+            ProviderRoutePlan(
+                provider_name=LOCAL_PROVIDER_NAME,
+                fallback_from="bogus",
+                enrichment_error="Unknown provider 'bogus'",
+            ),
+        ),
+        (
+            "gemini",
+            LOCAL_PROVIDER_NAME,
+            True,
+            (False, "missing GEMINI_API_KEY"),
+            ProviderRoutePlan(
+                provider_name=LOCAL_PROVIDER_NAME,
+                fallback_from="gemini",
+                enrichment_error="gemini not configured: missing GEMINI_API_KEY",
+            ),
+        ),
+        (
+            "gemini",
+            LOCAL_PROVIDER_NAME,
+            True,
+            (True, "configured"),
+            ProviderRoutePlan(provider_name="gemini"),
+        ),
+    ],
+)
+def test_plan_provider_route_all_cases(
+    requested: str | None,
+    default_provider: str,
+    enrichment_enabled: bool,
+    target_status: tuple[bool, str] | None,
+    expected: ProviderRoutePlan,
+) -> None:
+    plan = plan_provider_route(
+        requested,
+        default_provider=default_provider,
+        enrichment_enabled=enrichment_enabled,
+        target_status=target_status,
+    )
+    assert plan == expected
+
+
+@pytest.mark.parametrize(
+    ("metrics", "expected_ok", "expected_substr"),
+    [
+        (ImageQualityMetrics(width=79, height=200), False, "too small"),
+        (ImageQualityMetrics(width=400, height=600, mean_luma=20.0, std_luma=30.0, edge_mean=10.0, edge_std=30.0), False, "too dark"),
+        (ImageQualityMetrics(width=400, height=600, mean_luma=120.0, std_luma=8.0, edge_mean=10.0, edge_std=30.0), False, "blank or lacks contrast"),
+        (ImageQualityMetrics(width=400, height=600, mean_luma=252.0, std_luma=12.0, edge_mean=10.0, edge_std=30.0), False, "overexposed"),
+        (ImageQualityMetrics(width=400, height=600, mean_luma=180.0, std_luma=40.0, edge_mean=4.0, edge_std=20.0), False, "too blurry"),
+        (ImageQualityMetrics(width=400, height=600, mean_luma=180.0, std_luma=40.0, edge_mean=12.0, edge_std=35.0), True, None),
+    ],
+)
+def test_evaluate_image_metrics_all_thresholds(
+    metrics: ImageQualityMetrics,
+    expected_ok: bool,
+    expected_substr: str | None,
+) -> None:
+    ok, reason = evaluate_image_metrics(metrics)
+    assert ok is expected_ok
+    if expected_substr is None:
+        assert reason is None
+    else:
+        assert reason is not None and expected_substr in reason
+
+
+def test_assess_extraction_readability() -> None:
+    ok_ext = ReceiptExtraction(merchant="TRADER JOE'S", total=9.99)
+    assert assess_extraction_readability(ok_ext, "TRADER JOE'S TOTAL 9.99") == (True, None)
+    assert assess_extraction_readability(ok_ext, "hi") == (
+        False,
+        "OCR extracted too little readable text.",
+    )
+    empty_ext = ReceiptExtraction()
+    assert assess_extraction_readability(empty_ext, "1234567890abcdef") == (
+        False,
+        "Could not identify merchant, line items, or total.",
+    )
+
+
+def test_plan_chunk_ranges_overlap_sliver_and_stall_clamp() -> None:
+    # Non-chunked
+    assert plan_chunk_ranges(600, 1200) == ((0, 1200),)
+
+    # Overlap math with exact cursor splits
+    ranges = plan_chunk_ranges(600, 2300, find_split=lambda y: y, target_height=950, overlap=140)
+    assert ranges == ((0, 1020), (880, 1970), (1830, 2300))
+
+    # Sliver-tail suppression: height=1200 with height_threshold=1000, aspect=1.5, target=950 -> tail < 950//3
+    sliver_ranges = plan_chunk_ranges(
+        600, 1200, find_split=lambda y: y, height_threshold=1000, aspect_threshold=1.5, target_height=950, overlap=140
+    )
+    assert sliver_ranges == ((0, 1200),)
+
+    # Stalled find_split (always returns 10) clamps to cursor
+    stalled = plan_chunk_ranges(600, 2300, find_split=lambda _y: 10, target_height=950, overlap=140)
+    assert stalled == ((0, 1020), (880, 1970), (1830, 2300))
+
+
+def test_find_pii_spans_matches_strip_pii_text_rules() -> None:
+    line = "VISA ****1234 Tel: (503) 555-0199"
+    spans = find_pii_spans(line)
+    masked = [line[s:e] for s, e in spans]
+    assert " ****1234" in masked
+    assert "Tel: (503) 555-0199" in masked
+    assert find_pii_spans("") == ()
+
+
+def test_resolve_enrichment_result_preserves_ok_local_on_cloud_fallback() -> None:
+    existing = ReceiptOut(
+        id=1,
+        status="ok",
+        image_path="a.png",
+        image_size_bytes=100,
+        image_sha256="abc",
+        image_url="/api/receipts/1/image",
+        mime_type="image/png",
+        provider="ocria-nano",
+        merchant="ACME",
+        total=10.0,
+        raw_text="ACME 10.00",
+        line_items=[LineItem(name="MILK", price=10.0)],
+        chunks=[ChunkRecord(chunk_index=0, y_start=0, y_end=500, status="ok")],
+        created_at="2025-01-01T00:00:00Z",
+        updated_at="2025-01-01T00:00:00Z",
+    )
+    fallback_processed = _ProcessedImage(
+        status="unreadable",
+        unreadable_reason="bad",
+        provider="ocria-nano",
+        fallback_from="gemini",
+        enrichment_error="timeout",
+        extraction=ReceiptExtraction(readable=False),
+    )
+    # Preserves existing when existing.provider ("ocria-nano") != fallback? Wait:
+    # When existing.provider == "gemini" (or different from processed.provider), it preserves.
+    existing_cloud = existing.model_copy(update={"provider": "claude"})
+    preserved = resolve_enrichment_result(existing_cloud, fallback_processed)
+    assert preserved.status == "ok"
+    assert preserved.provider == "claude"
+    assert preserved.fallback_from == "gemini"
+    assert preserved.enrichment_error == "timeout"
+    assert preserved.extraction.merchant == "ACME"
+
+    # When fallback_from is None, returns processed directly.
+    direct = _ProcessedImage(
+        status="ok",
+        unreadable_reason=None,
+        provider="gemini",
+        fallback_from=None,
+        enrichment_error=None,
+        extraction=ReceiptExtraction(merchant="NEW", total=12.0),
+    )
+    assert resolve_enrichment_result(existing, direct) == direct
+
+
+def test_merge_chunk_extractions_and_summarize_chunk_counts() -> None:
+    ext0 = ReceiptExtraction(
+        raw_text="ACME\n123 MAIN ST\n03/15/25\nMILK 3.50\nTOTAL 3.50",
+        merchant="ACME",
+        address="123 MAIN ST",
+        receipt_date="03/15/25",
+        total=3.50,
+        line_items=[LineItem(name="MILK", price=3.50, chunk_index=0)],
+    )
+    ext1 = ReceiptExtraction(
+        raw_text="BREAD 2.50\nTAX 0.50\nTOTAL 6.50\nCARD 4321",
+        merchant="IGNORED FOOTER",
+        tax=0.50,
+        total=6.50,
+        card_last4="4321",
+        line_items=[LineItem(name="BREAD", price=2.50, chunk_index=1)],
+    )
+    rec0 = ChunkRecord(
+        chunk_index=0, y_start=0, y_end=950, status="ok", raw_text=ext0.raw_text, item_count=1, extracted_total=3.50
+    )
+    rec1 = ChunkRecord(
+        chunk_index=1, y_start=880, y_end=1800, status="ok", raw_text=ext1.raw_text, item_count=1, extracted_total=6.50
+    )
+    status, reason, merged = merge_chunk_extractions([rec0, rec1], [(0, ext0), (1, ext1)])
+    assert status == "ok"
+    assert reason is None
+    assert merged.merchant == "ACME"
+    assert merged.address == "123 MAIN ST"
+    assert merged.total == 6.50
+    assert merged.tax == 0.50
+    assert merged.card_last4 == "4321"
+    assert [i.name for i in merged.line_items] == ["MILK", "BREAD"]
+
+    # Failed final chunk -> total=None and status="partial"
+    failed_rec1 = ChunkRecord(
+        chunk_index=1, y_start=880, y_end=1800, status="failed", error="timeout"
+    )
+    partial_status, partial_reason, partial_ext = merge_chunk_extractions([rec0, failed_rec1], [(0, ext0)])
+    assert partial_status == "partial"
+    assert partial_reason is None
+    assert partial_ext.total is None
+
+    assert summarize_chunk_counts([rec0, failed_rec1], "partial") == (2, 1, 1)
+    assert summarize_chunk_counts([], "unreadable") == (1, 0, 0)
+    assert summarize_chunk_counts([], "ok") == (1, 1, 0)
