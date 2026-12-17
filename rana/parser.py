@@ -189,7 +189,21 @@ _STREET_SUFFIX_RE = re.compile(
     r"\b(?:Rd|Road|St|Street|Ave|Avenue|Blvd|Boulevard|Dr|Drive|Ln|Lane|Way|Hwy|Highway|Pkwy|Parkway|Ct|Court|Pl|Place|Cir|Circle|Ter|Terrace)\b\.?",
     re.IGNORECASE,
 )
-_CITY_STATE_ZIP_RE = re.compile(r"\b[A-Za-z .'-]+,\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?\b")
+_US_STATES: frozenset[str] = frozenset(
+    {
+        "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA",
+        "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD",
+        "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ",
+        "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC",
+        "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY",
+        "DC", "PR",
+    }
+)
+_CITY_STATE_ZIP_RE = re.compile(
+    r"^\s*[A-Za-z][A-Za-z .'-]{1,40}?(?:,\s*|\s+)([A-Za-z]{2})\s+\d{5}(?:-\d{4})?\s*$"
+)
+_CITY_STATE_RE = re.compile(r"^\s*[A-Za-z][A-Za-z .'-]{1,40}?,\s*([A-Za-z]{2})\s*$")
+_DIRECTIONAL_RE = re.compile(r"\b(?:N|S|E|W|NE|NW|SE|SW)\b")
 _DATE_RE = re.compile(
     r"\b(\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|"
     r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{2,4})\b",
@@ -465,13 +479,45 @@ def _extract_merchant(lines: list[str], dist_fn: DistanceFn = osa_distance) -> s
     return None
 
 
+def _is_city_state_line(line: str) -> bool:
+    m = _CITY_STATE_ZIP_RE.match(line) or _CITY_STATE_RE.match(line)
+    return bool(m and m.group(1).upper() in _US_STATES)
+
+
+def _looks_like_street_line(line: str) -> bool:
+    cleaned = line.strip()
+    if not cleaned or _PRICE_AT_END_RE.search(cleaned) or _DATE_RE.search(cleaned):
+        return False
+    if _BARE_WHOLESALE_RE.match(cleaned):
+        return False
+    has_suffix = bool(_STREET_SUFFIX_RE.search(cleaned))
+    has_number = bool(re.match(r"^\d{1,6}\s+[A-Za-z]", cleaned))
+    has_directional = bool(_DIRECTIONAL_RE.search(cleaned) and len(cleaned.split()) >= 2)
+    if not (has_suffix or has_number or has_directional):
+        return False
+    if not (has_suffix or has_number):
+        _, norm, _ = _normalize_label(cleaned)
+        if any(" ".join(phrase) == norm for spec in _MERCHANT_SPECS for phrase in spec.phrases):
+            return False
+    return True
+
+
 def _extract_address(lines: list[str]) -> str | None:
+    # Pass 1: strict street number + street suffix
     for idx, line in enumerate(lines):
         if re.search(r"\b\d{1,6}\s+.+", line) and _STREET_SUFFIX_RE.search(line):
             addr = line.strip()
-            if idx + 1 < len(lines) and _CITY_STATE_ZIP_RE.search(lines[idx + 1]):
+            if idx + 1 < len(lines) and _is_city_state_line(lines[idx + 1]):
                 addr = f"{addr}, {lines[idx + 1].strip()}"
             return addr
+
+    # Pass 2: City, ST [ZIP] fallback with optional preceding street/location line
+    for idx, line in enumerate(lines):
+        if _is_city_state_line(line):
+            city_state = line.strip()
+            if idx > 0 and _looks_like_street_line(lines[idx - 1]):
+                return f"{lines[idx - 1].strip()}, {city_state}"
+            return city_state
     return None
 
 

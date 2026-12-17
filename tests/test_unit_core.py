@@ -3,8 +3,16 @@ from __future__ import annotations
 import pytest
 
 from rana.chunking import dedupe_chunk_items, should_chunk
-from rana.parser import _extract_merchant, _stdlib_osa_distance, classify_priced_line, osa_distance, parse_receipt_text
+from rana.parser import (
+    _extract_address,
+    _extract_merchant,
+    _stdlib_osa_distance,
+    classify_priced_line,
+    osa_distance,
+    parse_receipt_text,
+)
 from rana.pipeline import build_highlight_boxes, merge_chunk_extractions
+from rana.sanitize import strip_pii_text
 from rana.schemas import ChunkRecord, LineItem, ReceiptExtraction, ReceiptOut, as_number
 from tests.conftest import StubProvider, make_blank_image, make_readable_image
 
@@ -401,3 +409,35 @@ def test_extract_merchant_preserves_local_stores_verbatim(header: str) -> None:
 )
 def test_should_chunk_thresholds(width: int, height: int, expected: bool) -> None:
     assert should_chunk(width, height) is expected
+
+
+def test_strip_pii_text_preserves_store_numbers_across_newlines() -> None:
+    raw = (
+        "Tisard #111\n"
+        "7850 SW Dartmouth\n"
+        "Tigard, OR 97223\n"
+        "CARD # *000000000005506\n"
+        "VISA ****1234\n"
+        "Phone: (503) 555-0199"
+    )
+    cleaned = strip_pii_text(raw)
+    assert "Tisard #111" in cleaned
+    assert "7850 SW Dartmouth" in cleaned
+    assert "Tigard, OR 97223" in cleaned
+    assert "000000000005506" not in cleaned
+    assert "1234" not in cleaned
+    assert "555-0199" not in cleaned
+
+
+def test_extract_address_costco_directional_fallback() -> None:
+    lines = ["WHOLESALE", "Tisard #111", "7850 SW Dartmouth", "Tigard, OR 97223"]
+    assert _extract_address(lines) == "7850 SW Dartmouth, Tigard, OR 97223"
+
+
+def test_extract_address_chick_fil_a_city_state_fallback() -> None:
+    lines = ["Welcome to Chick-", "Cedar Hills Blvd FSR () 7", "Beaverton, OR"]
+    assert _extract_address(lines) == "Cedar Hills Blvd FSR () 7, Beaverton, OR"
+
+
+def test_extract_address_non_address_lines_return_none() -> None:
+    assert _extract_address(["PPR, BELL GRN 1.99", "DRIVE THRU"]) is None
