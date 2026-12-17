@@ -1623,11 +1623,7 @@ class ReceiptRepository:
                 needs_review = True
                 excluded_from_stats = True
                 review_reason = review_reason or str(backlog_row["reason"] or "rejected")
-            elif (
-                not ocr_reran
-                and existing_backlog_status in {"confirmed", "amended"}
-                and review_reason == "low_confidence"
-            ):
+            elif not ocr_reran and existing_backlog_status in {"confirmed", "amended"}:
                 needs_review = False
                 review_reason = None
                 excluded_from_stats = False

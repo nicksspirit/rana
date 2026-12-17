@@ -312,3 +312,42 @@ def test_backlog_quarantine_approve_and_missing_image_reattach(app_factory) -> N
     )
     assert reattached.status_code == 200
     assert reattached.json()["missing_image"] is False
+
+
+def test_approve_totals_mismatch_preserves_approval_and_includes_in_dashboard(
+    app_factory,
+) -> None:
+    ext = ReceiptExtraction(
+        raw_text="WINCO\n100 Main St\n2026-03-15\nMILK 5.00\nTOTAL 9.99",
+        merchant="WinCo",
+        address="100 Main St",
+        receipt_date="2026-03-15",
+        total=9.99,
+        line_items=[LineItem(name="MILK", price=5.00)],
+    )
+    client, _, _ = app_factory(providers={"ocria-nano": StubProvider(result=ext)})
+
+    rec = client.post(
+        "/api/receipts",
+        files={
+            "file": ("bad.jpg", make_readable_image(fmt="JPEG", seed=50), "image/jpeg")
+        },
+    ).json()
+    assert rec["totals_mismatch"] is True
+    assert rec["needs_review"] is True
+    assert rec["excluded_from_stats"] is True
+    assert rec["review_reason"] == "totals_mismatch"
+
+    approved = client.post(f"/api/backlog/{rec['id']}/approve")
+    assert approved.status_code == 200
+    body = approved.json()
+    assert body["needs_review"] is False
+    assert body["excluded_from_stats"] is False
+    assert body["review_reason"] is None
+
+    pending = client.get("/api/backlog").json()
+    assert all(item["id"] != rec["id"] for item in pending["items"])
+
+    summary = client.get("/api/dashboard/summary").json()
+    assert summary["receipt_count"] == 1
+    assert summary["total_spend"] == 9.99
