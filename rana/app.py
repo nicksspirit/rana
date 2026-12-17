@@ -13,7 +13,7 @@ from rana.deps import AppContainer
 from rana.filestore import FileStore, build_file_store
 from rana.pipeline import ReceiptPipeline
 from rana.providers import ProviderRegistry
-from rana.routers import aliases, backlog, batches, dashboard, receipts, system
+from rana.routers import aliases, backlog, backup, batches, dashboard, receipts, system
 from rana.storage import ReceiptRepository
 
 
@@ -37,8 +37,12 @@ def create_app(
     batch_runner: BatchRunner | None = None,
 ) -> FastAPI:
     cfg = settings or load_settings()
-    reg = registry or (pipeline.registry if pipeline is not None else ProviderRegistry.from_settings(cfg))
-    store = file_store or (pipeline.file_store if pipeline is not None else build_file_store(cfg))
+    reg = registry or (
+        pipeline.registry if pipeline is not None else ProviderRegistry.from_settings(cfg)
+    )
+    store = file_store or (
+        pipeline.file_store if pipeline is not None else build_file_store(cfg)
+    )
     repo = pipeline.repo if pipeline is not None else ReceiptRepository(cfg.db_path)
     pipe = pipeline or ReceiptPipeline(cfg, store, repo, reg)
     runner = batch_runner or BatchRunner(repo, pipe, batch_root_dir=cfg.batch_root_dir)
@@ -59,6 +63,7 @@ def create_app(
     app.include_router(batches.router)
     app.include_router(aliases.router)
     app.include_router(dashboard.router)
+    app.include_router(backup.router)
 
     static_dir = Path(__file__).resolve().parent / "static"
     if static_dir.is_dir():

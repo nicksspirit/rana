@@ -75,9 +75,13 @@ def validate_media_bytes(
 ) -> tuple[str, str]:
     """Validate magic bytes and structure strictly for JPEG, PNG, and PDF."""
     if not data:
-        raise UnsupportedMediaError("Empty file; only JPEG, PNG, and PDF files are supported.")
+        raise UnsupportedMediaError(
+            "Empty file; only JPEG, PNG, and PDF files are supported."
+        )
 
-    normalized_ct = content_type.split(";", 1)[0].strip().lower() if content_type else None
+    normalized_ct = (
+        content_type.split(";", 1)[0].strip().lower() if content_type else None
+    )
 
     if data[:5] == b"%PDF-":
         if normalized_ct and normalized_ct not in _ALLOWED_PDF_CONTENT_TYPES:
@@ -108,7 +112,9 @@ def validate_media_bytes(
     expected_mime, ext = _ALLOWED_IMAGE_FORMATS[fmt]
     if normalized_ct and normalized_ct not in {expected_mime, "image/jpg"}:
         if normalized_ct not in {"application/octet-stream"}:
-            raise UnsupportedMediaError(f"Content-Type {content_type!r} does not match {expected_mime}.")
+            raise UnsupportedMediaError(
+                f"Content-Type {content_type!r} does not match {expected_mime}."
+            )
 
     return expected_mime, ext
 
@@ -178,7 +184,8 @@ CREATE TABLE IF NOT EXISTS receipt_chunks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_line_items_receipt_id ON line_items(receipt_id, position);
-CREATE INDEX IF NOT EXISTS idx_receipt_chunks_receipt_id ON receipt_chunks(receipt_id, chunk_index);
+CREATE INDEX IF NOT EXISTS idx_receipt_chunks_receipt_id ON receipt_chunks(receipt_id,
+chunk_index);
 
 CREATE TABLE IF NOT EXISTS batch_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -219,7 +226,8 @@ CREATE TABLE IF NOT EXISTS canonical_variants (
     updated_at TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_variants_identity
-    ON canonical_variants(LOWER(canonical_name), item_type, COALESCE(restaurant_scope_key, ''));
+    ON canonical_variants(LOWER(canonical_name), item_type, COALESCE(restaurant_scope_key,
+    ''));
 
 CREATE TABLE IF NOT EXISTS store_aliases (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -239,7 +247,8 @@ CREATE TABLE IF NOT EXISTS suggested_aliases (
     shorthand_sample TEXT NOT NULL,
     suggested_name TEXT NOT NULL,
     item_type TEXT NOT NULL DEFAULT 'grocery',
-    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'promoted', 'dismissed', 'declined')),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'promoted',
+    'dismissed', 'declined')),
     promoted_variant_id INTEGER REFERENCES canonical_variants(id) ON DELETE SET NULL,
     variant_id INTEGER REFERENCES canonical_variants(id) ON DELETE SET NULL,
     receipt_count INTEGER NOT NULL DEFAULT 0,
@@ -263,12 +272,14 @@ CREATE TABLE IF NOT EXISTS manual_alias_edits (
 CREATE TABLE IF NOT EXISTS receipt_backlog (
     receipt_id INTEGER PRIMARY KEY REFERENCES receipts(id) ON DELETE CASCADE,
     reason TEXT NOT NULL,
-    review_status TEXT NOT NULL CHECK(review_status IN ('pending', 'confirmed', 'amended', 'rejected')),
+    review_status TEXT NOT NULL CHECK(review_status IN ('pending', 'confirmed', 'amended',
+    'rejected')),
     added_at TEXT NOT NULL,
     reviewed_at TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_batch_items_batch_status ON batch_items(batch_id, status, position);
+CREATE INDEX IF NOT EXISTS idx_batch_items_batch_status ON batch_items(batch_id, status,
+position);
 CREATE INDEX IF NOT EXISTS idx_backlog_status ON receipt_backlog(review_status, added_at);
 """
 
@@ -316,10 +327,12 @@ _LINE_ITEMS_MIGRATIONS: tuple[tuple[str, str], ...] = (
 )
 
 _POST_MIGRATION_INDEXES_SQL = """
-CREATE INDEX IF NOT EXISTS idx_receipts_dup_lookup ON receipts(normalized_address, receipt_date, total);
+CREATE INDEX IF NOT EXISTS idx_receipts_dup_lookup ON receipts(normalized_address,
+receipt_date, total);
 CREATE INDEX IF NOT EXISTS idx_receipts_date_status ON receipts(receipt_date, status);
 CREATE INDEX IF NOT EXISTS idx_line_items_variant ON line_items(variant_id);
-CREATE INDEX IF NOT EXISTS idx_line_items_parent ON line_items(parent_category, item_type);
+CREATE INDEX IF NOT EXISTS idx_line_items_parent ON line_items(parent_category,
+item_type);
 """
 
 
@@ -334,9 +347,15 @@ def _apply_additive_columns(
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
 
 
-def summarize_chunk_counts(chunks: Sequence[ChunkRecord], status: ReceiptStatus) -> tuple[int, int, int]:
+def summarize_chunk_counts(
+    chunks: Sequence[ChunkRecord], status: ReceiptStatus
+) -> tuple[int, int, int]:
     chunks_total = len(chunks) if chunks else 1
-    chunks_succeeded = sum(1 for c in chunks if c.status == "ok") if chunks else (0 if status == "unreadable" else 1)
+    chunks_succeeded = (
+        sum(1 for c in chunks if c.status == "ok")
+        if chunks
+        else (0 if status == "unreadable" else 1)
+    )
     chunks_failed = sum(1 for c in chunks if c.status == "failed") if chunks else 0
     return chunks_total, chunks_succeeded, chunks_failed
 
@@ -436,7 +455,9 @@ def _row_to_receipt_out(
         backlog_added_at=backlog_row["added_at"] if backlog_row else None,
         excluded_from_stats=bool(row["excluded_from_stats"]),
         duplicate_status=dup_status,
-        duplicate_of_receipt_id=int(row["dup_of_receipt_id"]) if row["dup_of_receipt_id"] is not None else None,
+        duplicate_of_receipt_id=int(row["dup_of_receipt_id"])
+        if row["dup_of_receipt_id"] is not None
+        else None,
         duplicate_skip_reason=row["dup_skip_reason"],
         totals_mismatch=bool(row["totals_mismatch"]),
         totals_mismatch_reason=row["totals_mismatch_reason"],
@@ -468,12 +489,22 @@ class ReceiptRepository:
                 with conn:
                     _apply_additive_columns(conn, "receipts", _RECEIPTS_MIGRATIONS)
                     _apply_additive_columns(conn, "line_items", _LINE_ITEMS_MIGRATIONS)
-                    _apply_additive_columns(conn, "suggested_aliases", _SUGGESTED_ALIASES_MIGRATIONS)
+                    _apply_additive_columns(
+                        conn, "suggested_aliases", _SUGGESTED_ALIASES_MIGRATIONS
+                    )
                     sa_row = conn.execute(
-                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'suggested_aliases'"
+                        (
+                            "SELECT sql FROM sqlite_master WHERE type = 'table' AND "
+                            "name = 'suggested_aliases'"
+                        )
                     ).fetchone()
                     if sa_row and sa_row[0] and "UNIQUE(store_key" not in sa_row[0]:
-                        conn.execute("ALTER TABLE suggested_aliases RENAME TO suggested_aliases_old")
+                        conn.execute(
+                            (
+                                "ALTER TABLE suggested_aliases RENAME TO "
+                                "suggested_aliases_old"
+                            )
+                        )
                         conn.execute(
                             """
                             CREATE TABLE suggested_aliases (
@@ -483,9 +514,12 @@ class ReceiptRepository:
                                 shorthand_sample TEXT NOT NULL,
                                 suggested_name TEXT NOT NULL,
                                 item_type TEXT NOT NULL DEFAULT 'grocery',
-                                status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'promoted', 'dismissed', 'declined')),
-                                promoted_variant_id INTEGER REFERENCES canonical_variants(id) ON DELETE SET NULL,
-                                variant_id INTEGER REFERENCES canonical_variants(id) ON DELETE SET NULL,
+                                status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN
+                                ('pending', 'promoted', 'dismissed', 'declined')),
+                                promoted_variant_id INTEGER REFERENCES
+                                canonical_variants(id) ON DELETE SET NULL,
+                                variant_id INTEGER REFERENCES canonical_variants(id) ON
+                                DELETE SET NULL,
                                 receipt_count INTEGER NOT NULL DEFAULT 0,
                                 created_at TEXT NOT NULL,
                                 updated_at TEXT NOT NULL,
@@ -496,12 +530,16 @@ class ReceiptRepository:
                         conn.execute(
                             """
                             INSERT OR IGNORE INTO suggested_aliases (
-                                id, store_key, shorthand_norm, shorthand_sample, suggested_name,
-                                item_type, status, promoted_variant_id, variant_id, receipt_count,
+                                id, store_key, shorthand_norm, shorthand_sample,
+                                suggested_name,
+                                item_type, status, promoted_variant_id, variant_id,
+                                receipt_count,
                                 created_at, updated_at
                             )
-                            SELECT id, COALESCE(store_key, '*'), shorthand_norm, shorthand_sample, suggested_name,
-                                item_type, status, promoted_variant_id, variant_id, COALESCE(receipt_count, 0),
+                            SELECT id, COALESCE(store_key, '*'), shorthand_norm,
+                            shorthand_sample, suggested_name,
+                                item_type, status, promoted_variant_id, variant_id,
+                                COALESCE(receipt_count, 0),
                                 created_at, updated_at
                             FROM suggested_aliases_old
                             """
@@ -509,21 +547,37 @@ class ReceiptRepository:
                         conn.execute("DROP TABLE suggested_aliases_old")
                     conn.execute("DROP TABLE IF EXISTS suggested_alias_receipts")
                     idx_row = conn.execute(
-                        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_variants_identity'"
+                        (
+                            "SELECT sql FROM sqlite_master WHERE type = 'index' AND "
+                            "name = 'idx_variants_identity'"
+                        )
                     ).fetchone()
-                    if idx_row and idx_row[0] and ("item_type" not in idx_row[0] or "LOWER(" not in idx_row[0]):
+                    if (
+                        idx_row
+                        and idx_row[0]
+                        and ("item_type" not in idx_row[0] or "LOWER(" not in idx_row[0])
+                    ):
                         conn.execute("DROP INDEX idx_variants_identity")
                         conn.execute(
                             "CREATE UNIQUE INDEX IF NOT EXISTS idx_variants_identity "
-                            "ON canonical_variants(LOWER(canonical_name), item_type, COALESCE(restaurant_scope_key, ''))"
+                            "ON canonical_variants(LOWER(canonical_name), "
+                            "item_type, COALESCE(restaurant_scope_key, ''))"
                         )
                     conn.executescript(_POST_MIGRATION_INDEXES_SQL)
                     conn.execute(
-                        "UPDATE receipts SET ocr_total = total WHERE ocr_total IS NULL AND total IS NOT NULL"
+                        (
+                            "UPDATE receipts SET ocr_total = total WHERE ocr_total IS "
+                            "NULL AND total IS NOT NULL"
+                        )
                     )
-                    conn.execute("UPDATE line_items SET ocr_name = name WHERE ocr_name IS NULL")
                     conn.execute(
-                        "UPDATE line_items SET ocr_price = price WHERE ocr_price IS NULL AND price IS NOT NULL"
+                        "UPDATE line_items SET ocr_name = name WHERE ocr_name IS NULL"
+                    )
+                    conn.execute(
+                        (
+                            "UPDATE line_items SET ocr_price = price WHERE ocr_price "
+                            "IS NULL AND price IS NOT NULL"
+                        )
                     )
             self._initialized = True
 
@@ -536,22 +590,29 @@ class ReceiptRepository:
             with conn:
                 yield conn
 
-    def _build_receipt_out(self, conn: sqlite3.Connection, row: sqlite3.Row, *, duplicate: bool = False) -> ReceiptOut:
+    def _build_receipt_out(
+        self, conn: sqlite3.Connection, row: sqlite3.Row, *, duplicate: bool = False
+    ) -> ReceiptOut:
         rid = int(row["id"])
         item_rows = conn.execute(
             "SELECT * FROM line_items WHERE receipt_id = ? ORDER BY position ASC",
             (rid,),
         ).fetchall()
         chunk_rows = conn.execute(
-            "SELECT chunk_index, y_start, y_end, status, error, raw_text, item_count, extracted_total "
-            "FROM receipt_chunks WHERE receipt_id = ? ORDER BY chunk_index ASC",
+            (
+                "SELECT chunk_index, y_start, y_end, status, error, raw_text, "
+                "item_count, extracted_total "
+                "FROM receipt_chunks WHERE receipt_id = ? ORDER BY chunk_index ASC"
+            ),
             (rid,),
         ).fetchall()
         backlog_row = conn.execute(
             "SELECT review_status, added_at FROM receipt_backlog WHERE receipt_id = ?",
             (rid,),
         ).fetchone()
-        return _row_to_receipt_out(row, item_rows, chunk_rows, duplicate=duplicate, backlog_row=backlog_row)
+        return _row_to_receipt_out(
+            row, item_rows, chunk_rows, duplicate=duplicate, backlog_row=backlog_row
+        )
 
     def _insert_children(
         self,
@@ -561,11 +622,15 @@ class ReceiptRepository:
         chunks: Sequence[ChunkRecord],
     ) -> None:
         conn.executemany(
-            "INSERT INTO line_items ("
-            "receipt_id, position, name, ocr_name, name_manually_edited, price, ocr_price, price_manually_edited, "
-            "quantity, unit, raw_line, chunk_index, variant_id, canonical_name, item_type, normalization_status, "
-            "parent_category, subcategory, restaurant_scope_key"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "INSERT INTO line_items ("
+                "receipt_id, position, name, ocr_name, name_manually_edited, price, "
+                "ocr_price, price_manually_edited, "
+                "quantity, unit, raw_line, chunk_index, variant_id, canonical_name, "
+                "item_type, normalization_status, "
+                "parent_category, subcategory, restaurant_scope_key"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ),
             [
                 (
                     receipt_id,
@@ -592,8 +657,11 @@ class ReceiptRepository:
             ],
         )
         conn.executemany(
-            "INSERT INTO receipt_chunks (receipt_id, chunk_index, y_start, y_end, status, error, raw_text, item_count, extracted_total) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "INSERT INTO receipt_chunks (receipt_id, chunk_index, y_start, y_end, "
+                "status, error, raw_text, item_count, extracted_total) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            ),
             [
                 (
                     receipt_id,
@@ -612,28 +680,41 @@ class ReceiptRepository:
 
     def find_by_sha256(self, sha256: str) -> ReceiptOut | None:
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM receipts WHERE image_sha256 = ?", (sha256,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM receipts WHERE image_sha256 = ?", (sha256,)
+            ).fetchone()
             return self._build_receipt_out(conn, row, duplicate=True) if row else None
 
     def get(self, receipt_id: int) -> ReceiptOut | None:
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             return self._build_receipt_out(conn, row) if row else None
 
     def list_receipts(self, limit: int = 100) -> list[ReceiptOut]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM receipts ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            rows = conn.execute(
+                "SELECT * FROM receipts ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
             if not rows:
                 return []
             ids = [int(r["id"]) for r in rows]
             placeholders = ",".join("?" for _ in ids)
             item_rows = conn.execute(
-                f"SELECT * FROM line_items WHERE receipt_id IN ({placeholders}) ORDER BY receipt_id, position ASC",
+                (
+                    f"SELECT * FROM line_items WHERE receipt_id IN "
+                    f"({placeholders}) ORDER BY receipt_id, position ASC"
+                ),
                 ids,
             ).fetchall()
             chunk_rows = conn.execute(
-                f"SELECT receipt_id, chunk_index, y_start, y_end, status, error, raw_text, item_count, extracted_total "
-                f"FROM receipt_chunks WHERE receipt_id IN ({placeholders}) ORDER BY receipt_id, chunk_index ASC",
+                (
+                    "SELECT receipt_id, chunk_index, y_start, y_end, status, "
+                    "error, raw_text, item_count, extracted_total "
+                    f"FROM receipt_chunks WHERE receipt_id IN ({placeholders}) "
+                    "ORDER BY receipt_id, chunk_index ASC"
+                ),
                 ids,
             ).fetchall()
             items_by_id: dict[int, list[sqlite3.Row]] = {rid: [] for rid in ids}
@@ -643,7 +724,9 @@ class ReceiptRepository:
             for cr in chunk_rows:
                 chunks_by_id[int(cr["receipt_id"])].append(cr)
             return [
-                _row_to_receipt_out(r, items_by_id[int(r["id"])], chunks_by_id[int(r["id"])])
+                _row_to_receipt_out(
+                    r, items_by_id[int(r["id"])], chunks_by_id[int(r["id"])]
+                )
                 for r in rows
             ]
 
@@ -663,17 +746,22 @@ class ReceiptRepository:
         chunks: Sequence[ChunkRecord],
     ) -> ReceiptOut:
         now = _utc_now()
-        chunks_total, chunks_succeeded, chunks_failed = summarize_chunk_counts(chunks, status)
+        chunks_total, chunks_succeeded, chunks_failed = summarize_chunk_counts(
+            chunks, status
+        )
 
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO receipts (
-                    status, unreadable_reason, image_path, image_size_bytes, image_sha256, mime_type,
-                    provider, fallback_from, enrichment_error, merchant, address, receipt_date,
+                    status, unreadable_reason, image_path, image_size_bytes, image_sha256,
+                    mime_type,
+                    provider, fallback_from, enrichment_error, merchant, address,
+                    receipt_date,
                     subtotal, tax, fees, total, ocr_total, card_last4, raw_text,
                     chunks_total, chunks_succeeded, chunks_failed, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?)
                 """,
                 (
                     status,
@@ -725,22 +813,29 @@ class ReceiptRepository:
         ocr_total: float | None = None,
     ) -> ReceiptOut | None:
         now = _utc_now()
-        chunks_total, chunks_succeeded, chunks_failed = summarize_chunk_counts(chunks, status)
+        chunks_total, chunks_succeeded, chunks_failed = summarize_chunk_counts(
+            chunks, status
+        )
         effective_ocr_total = ocr_total if ocr_total is not None else extraction.total
 
         with self._connect() as conn:
-            existing = conn.execute("SELECT id FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            existing = conn.execute(
+                "SELECT id FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             if not existing:
                 return None
             conn.execute(
                 """
                 UPDATE receipts SET
-                    status = ?, unreadable_reason = ?, image_path = ?, image_size_bytes = ?,
+                    status = ?, unreadable_reason = ?, image_path = ?, image_size_bytes =
+                    ?,
                     image_sha256 = ?, mime_type = ?, provider = ?, fallback_from = ?,
                     enrichment_error = ?, merchant = ?, address = ?, receipt_date = ?,
-                    subtotal = ?, tax = ?, fees = ?, total = ?, ocr_total = ?, card_last4 = ?, raw_text = ?,
+                    subtotal = ?, tax = ?, fees = ?, total = ?, ocr_total = ?, card_last4
+                    = ?, raw_text = ?,
                     chunks_total = ?, chunks_succeeded = ?, chunks_failed = ?,
-                    dup_check_status = 'checked_clear', dup_of_receipt_id = NULL, dup_skip_reason = NULL,
+                    dup_check_status = 'checked_clear', dup_of_receipt_id = NULL,
+                    dup_skip_reason = NULL,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -774,7 +869,9 @@ class ReceiptRepository:
             conn.execute("DELETE FROM line_items WHERE receipt_id = ?", (receipt_id,))
             conn.execute("DELETE FROM receipt_chunks WHERE receipt_id = ?", (receipt_id,))
             self._insert_children(conn, receipt_id, extraction.line_items, chunks)
-            row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             return self._build_receipt_out(conn, row)
 
     def update_receipt_enrichment(
@@ -792,11 +889,17 @@ class ReceiptRepository:
         ocr_total: float | None = None,
     ) -> ReceiptOut | None:
         now = _utc_now()
-        chunks_total, chunks_succeeded, chunks_failed = summarize_chunk_counts(chunks, status)
+        chunks_total, chunks_succeeded, chunks_failed = summarize_chunk_counts(
+            chunks, status
+        )
         effective_ocr_total = ocr_total if ocr_total is not None else extraction.total
 
         with self._connect() as conn:
-            where_clause = "WHERE id = ?" if expected_sha256 is None else "WHERE id = ? AND image_sha256 = ?"
+            where_clause = (
+                "WHERE id = ?"
+                if expected_sha256 is None
+                else "WHERE id = ? AND image_sha256 = ?"
+            )
             params: tuple[Any, ...] = (
                 status,
                 unreadable_reason,
@@ -826,8 +929,10 @@ class ReceiptRepository:
                 UPDATE receipts SET
                     status = ?, unreadable_reason = ?, provider = ?, fallback_from = ?,
                     enrichment_error = ?, merchant = ?, address = ?, receipt_date = ?,
-                    subtotal = ?, tax = ?, fees = ?, total = ?, ocr_total = ?, card_last4 = ?, raw_text = ?,
-                    chunks_total = ?, chunks_succeeded = ?, chunks_failed = ?, updated_at = ?
+                    subtotal = ?, tax = ?, fees = ?, total = ?, ocr_total = ?, card_last4
+                    = ?, raw_text = ?,
+                    chunks_total = ?, chunks_succeeded = ?, chunks_failed = ?, updated_at
+                    = ?
                 {where_clause}
                 """,
                 params,
@@ -837,7 +942,9 @@ class ReceiptRepository:
             conn.execute("DELETE FROM line_items WHERE receipt_id = ?", (receipt_id,))
             conn.execute("DELETE FROM receipt_chunks WHERE receipt_id = ?", (receipt_id,))
             self._insert_children(conn, receipt_id, extraction.line_items, chunks)
-            row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             return self._build_receipt_out(conn, row)
 
     def create_batch(
@@ -852,7 +959,8 @@ class ReceiptRepository:
         with self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO batch_jobs (folder_path, provider, status, total_files, created_at, updated_at)
+                INSERT INTO batch_jobs (folder_path, provider, status, total_files,
+                created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (folder_path, provider, initial_status, len(files), now, now),
@@ -860,12 +968,15 @@ class ReceiptRepository:
             batch_id = int(cur.lastrowid)
             conn.executemany(
                 """
-                INSERT INTO batch_items (batch_id, position, file_path, filename, status, attempts, updated_at)
+                INSERT INTO batch_items (batch_id, position, file_path, filename, status,
+                attempts, updated_at)
                 VALUES (?, ?, ?, ?, 'pending', 0, ?)
                 """,
                 [(batch_id, idx, fp, fn, now) for idx, (fp, fn) in enumerate(files)],
             )
-            row = conn.execute("SELECT * FROM batch_jobs WHERE id = ?", (batch_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM batch_jobs WHERE id = ?", (batch_id,)
+            ).fetchone()
             item_rows = conn.execute(
                 "SELECT * FROM batch_items WHERE batch_id = ? ORDER BY position ASC",
                 (batch_id,),
@@ -874,7 +985,9 @@ class ReceiptRepository:
 
     def get_batch(self, batch_id: int) -> BatchOut | None:
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM batch_jobs WHERE id = ?", (batch_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM batch_jobs WHERE id = ?", (batch_id,)
+            ).fetchone()
             if row is None:
                 return None
             item_rows = conn.execute(
@@ -894,7 +1007,10 @@ class ReceiptRepository:
             ids = [int(r["id"]) for r in rows]
             placeholders = ",".join("?" for _ in ids)
             item_rows = conn.execute(
-                f"SELECT * FROM batch_items WHERE batch_id IN ({placeholders}) ORDER BY batch_id, position ASC",
+                (
+                    f"SELECT * FROM batch_items WHERE batch_id IN "
+                    f"({placeholders}) ORDER BY batch_id, position ASC"
+                ),
                 ids,
             ).fetchall()
             items_by_batch: dict[int, list[sqlite3.Row]] = {bid: [] for bid in ids}
@@ -903,27 +1019,37 @@ class ReceiptRepository:
             return [_row_to_batch_out(r, items_by_batch[int(r["id"])]) for r in rows]
 
     def reset_interrupted_batch_items(self) -> list[int]:
-        """Reset any 'processing' items back to 'pending' and return batch IDs with pending work."""
+        """Reset 'processing' items to 'pending' and return batch IDs with work."""
         now = _utc_now()
         with self._connect() as conn:
             conn.execute(
-                "UPDATE batch_items SET status = 'pending', updated_at = ? WHERE status = 'processing'",
+                (
+                    "UPDATE batch_items SET status = 'pending', updated_at = ? WHERE "
+                    "status = 'processing'"
+                ),
                 (now,),
             )
             rows = conn.execute(
-                "SELECT DISTINCT batch_id FROM batch_items WHERE status = 'pending' ORDER BY batch_id ASC"
+                (
+                    "SELECT DISTINCT batch_id FROM batch_items WHERE status = "
+                    "'pending' ORDER BY batch_id ASC"
+                )
             ).fetchall()
             batch_ids = [int(r["batch_id"]) for r in rows]
             for bid in batch_ids:
                 conn.execute(
-                    "UPDATE batch_jobs SET status = 'queued', updated_at = ? WHERE id = ?",
+                    (
+                        "UPDATE batch_jobs SET status = 'queued', updated_at = ? WHERE "
+                        "id = ?"
+                    ),
                     (now, bid),
                 )
             dangling = conn.execute(
                 """
                 SELECT id FROM batch_jobs
                 WHERE status IN ('queued', 'running')
-                  AND id NOT IN (SELECT DISTINCT batch_id FROM batch_items WHERE status IN ('pending', 'processing'))
+                  AND id NOT IN (SELECT DISTINCT batch_id FROM batch_items WHERE status IN
+                  ('pending', 'processing'))
                 """
             ).fetchall()
             for r in dangling:
@@ -933,25 +1059,38 @@ class ReceiptRepository:
     def mark_batch_resumed(self, batch_id: int) -> BatchOut | None:
         now = _utc_now()
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM batch_jobs WHERE id = ?", (batch_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM batch_jobs WHERE id = ?", (batch_id,)
+            ).fetchone()
             if row is None:
                 return None
             conn.execute(
-                "UPDATE batch_items SET status = 'pending', updated_at = ? WHERE batch_id = ? AND status = 'processing'",
+                (
+                    "UPDATE batch_items SET status = 'pending', updated_at = ? WHERE "
+                    "batch_id = ? AND status = 'processing'"
+                ),
                 (now, batch_id),
             )
             pending_count = conn.execute(
-                "SELECT COUNT(*) FROM batch_items WHERE batch_id = ? AND status = 'pending'",
+                (
+                    "SELECT COUNT(*) FROM batch_items WHERE batch_id = ? AND status = "
+                    "'pending'"
+                ),
                 (batch_id,),
             ).fetchone()[0]
             if pending_count > 0:
                 conn.execute(
-                    "UPDATE batch_jobs SET status = 'queued', updated_at = ? WHERE id = ?",
+                    (
+                        "UPDATE batch_jobs SET status = 'queued', updated_at = ? WHERE "
+                        "id = ?"
+                    ),
                     (now, batch_id),
                 )
             elif row["status"] in {"queued", "running"}:
                 self._finalize_batch_status_conn(conn, batch_id, now)
-            row = conn.execute("SELECT * FROM batch_jobs WHERE id = ?", (batch_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM batch_jobs WHERE id = ?", (batch_id,)
+            ).fetchone()
             item_rows = conn.execute(
                 "SELECT * FROM batch_items WHERE batch_id = ? ORDER BY position ASC",
                 (batch_id,),
@@ -962,14 +1101,20 @@ class ReceiptRepository:
         now = _utc_now()
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM batch_items WHERE batch_id = ? AND status = 'pending' ORDER BY position ASC LIMIT 1",
+                (
+                    "SELECT * FROM batch_items WHERE batch_id = ? AND status = "
+                    "'pending' ORDER BY position ASC LIMIT 1"
+                ),
                 (batch_id,),
             ).fetchone()
             if row is None:
                 return None
             item_id = int(row["id"])
             cur = conn.execute(
-                "UPDATE batch_items SET status = 'processing', updated_at = ? WHERE id = ? AND status = 'pending'",
+                (
+                    "UPDATE batch_items SET status = 'processing', updated_at = ? "
+                    "WHERE id = ? AND status = 'pending'"
+                ),
                 (now, item_id),
             )
             if cur.rowcount == 0:
@@ -978,14 +1123,21 @@ class ReceiptRepository:
                 "UPDATE batch_jobs SET status = 'running', updated_at = ? WHERE id = ?",
                 (now, batch_id),
             )
-            updated = conn.execute("SELECT * FROM batch_items WHERE id = ?", (item_id,)).fetchone()
+            updated = conn.execute(
+                "SELECT * FROM batch_items WHERE id = ?", (item_id,)
+            ).fetchone()
             return _row_to_batch_item(updated)
 
-    def requeue_batch_item(self, item_id: int, *, attempts: int, reason: str | None = None) -> None:
+    def requeue_batch_item(
+        self, item_id: int, *, attempts: int, reason: str | None = None
+    ) -> None:
         now = _utc_now()
         with self._connect() as conn:
             conn.execute(
-                "UPDATE batch_items SET status = 'pending', attempts = ?, reason = ?, updated_at = ? WHERE id = ?",
+                (
+                    "UPDATE batch_items SET status = 'pending', attempts = ?, reason = "
+                    "?, updated_at = ? WHERE id = ?"
+                ),
                 (attempts, reason, now, item_id),
             )
 
@@ -1009,7 +1161,9 @@ class ReceiptRepository:
                 (status, attempts, receipt_id, reason, now, item_id),
             )
 
-    def _finalize_batch_status_conn(self, conn: sqlite3.Connection, batch_id: int, now: str) -> BatchStatus:
+    def _finalize_batch_status_conn(
+        self, conn: sqlite3.Connection, batch_id: int, now: str
+    ) -> BatchStatus:
         item_rows = conn.execute(
             "SELECT status FROM batch_items WHERE batch_id = ?",
             (batch_id,),
@@ -1040,9 +1194,14 @@ class ReceiptRepository:
         now = _utc_now()
         with self._connect() as conn:
             existing_rows = conn.execute(
-                "SELECT LOWER(canonical_name) AS lname, item_type FROM canonical_variants WHERE restaurant_scope_key IS NULL"
+                (
+                    "SELECT LOWER(canonical_name) AS lname, item_type FROM "
+                    "canonical_variants WHERE restaurant_scope_key IS NULL"
+                )
             ).fetchall()
-            existing_keys = {(str(r["lname"]), str(r["item_type"])) for r in existing_rows}
+            existing_keys = {
+                (str(r["lname"]), str(r["item_type"])) for r in existing_rows
+            }
 
         missing = [
             spec
@@ -1080,7 +1239,8 @@ class ReceiptRepository:
                 row = conn.execute(
                     """
                     SELECT id FROM canonical_variants
-                    WHERE LOWER(canonical_name) = LOWER(?) AND item_type = ? AND restaurant_scope_key IS NULL
+                    WHERE LOWER(canonical_name) = LOWER(?) AND item_type = ? AND
+                    restaurant_scope_key IS NULL
                     """,
                     (spec.canonical_name, spec.item_type),
                 ).fetchone()
@@ -1094,7 +1254,8 @@ class ReceiptRepository:
                     conn.execute(
                         """
                         INSERT OR IGNORE INTO store_aliases (
-                            store_key, shorthand_norm, shorthand_raw, variant_id, source, created_at
+                            store_key, shorthand_norm, shorthand_raw, variant_id, source,
+                            created_at
                         ) VALUES (?, ?, ?, ?, 'seed', ?)
                         """,
                         ("*", shorthand_norm, alias_raw, vid, now),
@@ -1102,7 +1263,9 @@ class ReceiptRepository:
 
     def list_catalog_variants(self) -> list[CatalogVariant]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM canonical_variants ORDER BY id ASC").fetchall()
+            rows = conn.execute(
+                "SELECT * FROM canonical_variants ORDER BY id ASC"
+            ).fetchall()
             out: list[CatalogVariant] = []
             for r in rows:
                 emb_raw = r["embedding_json"]
@@ -1139,7 +1302,10 @@ class ReceiptRepository:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT * FROM canonical_variants {where} ORDER BY parent_category ASC, canonical_name ASC",
+                (
+                    f"SELECT * FROM canonical_variants {where} ORDER BY "
+                    f"parent_category ASC, canonical_name ASC"
+                ),
                 params,
             ).fetchall()
             return [_row_to_variant_out(r) for r in rows]
@@ -1162,7 +1328,9 @@ class ReceiptRepository:
         if item_type == "restaurant":
             scope = (restaurant_scope_key or "").strip()
             if not scope:
-                raise ValueError("restaurant_scope_key is required for restaurant variants")
+                raise ValueError(
+                    "restaurant_scope_key is required for restaurant variants"
+                )
         else:
             scope = None
         if size_value is None and size_unit is None:
@@ -1173,7 +1341,8 @@ class ReceiptRepository:
             existing = conn.execute(
                 """
                 SELECT * FROM canonical_variants
-                WHERE LOWER(canonical_name) = LOWER(?) AND item_type = ? AND COALESCE(restaurant_scope_key, '') = COALESCE(?, '')
+                WHERE LOWER(canonical_name) = LOWER(?) AND item_type = ? AND
+                COALESCE(restaurant_scope_key, '') = COALESCE(?, '')
                 """,
                 (clean_name, item_type, scope),
             ).fetchone()
@@ -1215,7 +1384,8 @@ class ReceiptRepository:
                 existing = conn.execute(
                     """
                     SELECT * FROM canonical_variants
-                    WHERE LOWER(canonical_name) = LOWER(?) AND item_type = ? AND COALESCE(restaurant_scope_key, '') = COALESCE(?, '')
+                    WHERE LOWER(canonical_name) = LOWER(?) AND item_type = ? AND
+                    COALESCE(restaurant_scope_key, '') = COALESCE(?, '')
                     """,
                     (clean_name, item_type, scope),
                 ).fetchone()
@@ -1232,7 +1402,9 @@ class ReceiptRepository:
             parent = v.parent_category or "Uncategorized"
             grouped.setdefault((parent, v.item_type), []).append(v)
         out: list[ParentHierarchyOut] = []
-        for (parent, itype), group in sorted(grouped.items(), key=lambda kv: (kv[0][0].lower(), kv[0][1])):
+        for (parent, itype), group in sorted(
+            grouped.items(), key=lambda kv: (kv[0][0].lower(), kv[0][1])
+        ):
             subs = sorted({v.subcategory for v in group if v.subcategory})
             out.append(
                 ParentHierarchyOut(
@@ -1247,7 +1419,10 @@ class ReceiptRepository:
     def get_store_alias_map(self, store_key: str) -> dict[tuple[str, str], int]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT store_key, shorthand_norm, variant_id FROM store_aliases WHERE store_key IN (?, '*')",
+                (
+                    "SELECT store_key, shorthand_norm, variant_id FROM store_aliases "
+                    "WHERE store_key IN (?, '*')"
+                ),
                 (store_key,),
             ).fetchall()
             # Store-specific alias takes precedence over global '*' seed alias
@@ -1264,7 +1439,8 @@ class ReceiptRepository:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT a.*, v.canonical_name, v.item_type, v.parent_category, v.subcategory, v.restaurant_scope_key
+                SELECT a.*, v.canonical_name, v.item_type, v.parent_category,
+                v.subcategory, v.restaurant_scope_key
                 FROM store_aliases a
                 JOIN canonical_variants v ON v.id = a.variant_id
                 ORDER BY a.id DESC
@@ -1289,16 +1465,26 @@ class ReceiptRepository:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO store_aliases (store_key, shorthand_norm, shorthand_raw, variant_id, source, created_at)
+                INSERT INTO store_aliases (store_key, shorthand_norm, shorthand_raw,
+                variant_id, source, created_at)
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(store_key, shorthand_norm)
-                DO UPDATE SET shorthand_raw = excluded.shorthand_raw, variant_id = excluded.variant_id, source = excluded.source
+                DO UPDATE SET shorthand_raw = excluded.shorthand_raw, variant_id =
+                excluded.variant_id, source = excluded.source
                 """,
-                (norm_store_key, shorthand_norm, shorthand_raw.strip(), variant_id, source, now),
+                (
+                    norm_store_key,
+                    shorthand_norm,
+                    shorthand_raw.strip(),
+                    variant_id,
+                    source,
+                    now,
+                ),
             )
             row = conn.execute(
                 """
-                SELECT a.*, v.canonical_name, v.item_type, v.parent_category, v.subcategory, v.restaurant_scope_key
+                SELECT a.*, v.canonical_name, v.item_type, v.parent_category,
+                v.subcategory, v.restaurant_scope_key
                 FROM store_aliases a
                 JOIN canonical_variants v ON v.id = a.variant_id
                 WHERE a.store_key = ? AND a.shorthand_norm = ?
@@ -1323,22 +1509,32 @@ class ReceiptRepository:
     ) -> ReceiptOut | None:
         now = _utc_now()
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             if row is None:
                 return None
             conn.execute(
                 """
                 UPDATE receipts
-                SET store_type = ?, normalization_failed = ?, normalization_error = ?, updated_at = ?
+                SET store_type = ?, normalization_failed = ?, normalization_error = ?,
+                updated_at = ?
                 WHERE id = ?
                 """,
-                (store_type, 1 if normalization_failed else 0, normalization_error, now, receipt_id),
+                (
+                    store_type,
+                    1 if normalization_failed else 0,
+                    normalization_error,
+                    now,
+                    receipt_id,
+                ),
             )
             for item_id, res in item_updates:
                 conn.execute(
                     """
                     UPDATE line_items
-                    SET variant_id = ?, canonical_name = ?, item_type = ?, normalization_status = ?,
+                    SET variant_id = ?, canonical_name = ?, item_type = ?,
+                    normalization_status = ?,
                         parent_category = ?, subcategory = ?, restaurant_scope_key = ?
                     WHERE id = ? AND receipt_id = ?
                     """,
@@ -1354,7 +1550,9 @@ class ReceiptRepository:
                         receipt_id,
                     ),
                 )
-            updated = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            updated = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             return self._build_receipt_out(conn, updated)
 
     # --- M4: Data Integrity, Sticky Manual Edits, Backlog & Missing Images ---
@@ -1362,12 +1560,16 @@ class ReceiptRepository:
     def list_duplicate_candidates(self) -> list[DuplicateCandidate]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, address, normalized_address, receipt_date, total FROM receipts"
+                (
+                    "SELECT id, address, normalized_address, receipt_date, total FROM "
+                    "receipts"
+                )
             ).fetchall()
             return [
                 DuplicateCandidate(
                     id=int(r["id"]),
-                    address_key=r["normalized_address"] or normalize_address_key(r["address"]),
+                    address_key=r["normalized_address"]
+                    or normalize_address_key(r["address"]),
                     date_key=normalize_date_key(r["receipt_date"]),
                     total=r["total"],
                 )
@@ -1393,12 +1595,19 @@ class ReceiptRepository:
     ) -> ReceiptOut | None:
         now = _utc_now()
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             if row is None:
                 return None
             # Preserve explicit user resolution of a suspected duplicate
-            current_dup_status = _DUP_STATUS_MAP.get(str(row["dup_check_status"] or ""), "checked_clear")
-            if current_dup_status == "resolved_not_duplicate" and duplicate_status == "suspected_duplicate":
+            current_dup_status = _DUP_STATUS_MAP.get(
+                str(row["dup_check_status"] or ""), "checked_clear"
+            )
+            if (
+                current_dup_status == "resolved_not_duplicate"
+                and duplicate_status == "suspected_duplicate"
+            ):
                 duplicate_status = "resolved_not_duplicate"
                 duplicate_of_receipt_id = None
 
@@ -1406,7 +1615,9 @@ class ReceiptRepository:
                 "SELECT review_status, reason FROM receipt_backlog WHERE receipt_id = ?",
                 (receipt_id,),
             ).fetchone()
-            existing_backlog_status = str(backlog_row["review_status"]) if backlog_row else None
+            existing_backlog_status = (
+                str(backlog_row["review_status"]) if backlog_row else None
+            )
 
             if existing_backlog_status == "rejected":
                 needs_review = True
@@ -1421,7 +1632,11 @@ class ReceiptRepository:
                 review_reason = None
                 excluded_from_stats = False
 
-            miss_val = (1 if missing_image else 0) if missing_image is not None else int(row["missing_image"] or 0)
+            miss_val = (
+                (1 if missing_image else 0)
+                if missing_image is not None
+                else int(row["missing_image"] or 0)
+            )
             conn.execute(
                 """
                 UPDATE receipts SET
@@ -1464,7 +1679,8 @@ class ReceiptRepository:
             elif needs_review and review_reason:
                 conn.execute(
                     """
-                    INSERT INTO receipt_backlog (receipt_id, reason, review_status, added_at)
+                    INSERT INTO receipt_backlog (receipt_id, reason, review_status,
+                    added_at)
                     VALUES (?, ?, 'pending', ?)
                     ON CONFLICT(receipt_id) DO UPDATE SET
                         reason = excluded.reason,
@@ -1475,13 +1691,21 @@ class ReceiptRepository:
                 )
             else:
                 conn.execute(
-                    "UPDATE receipt_backlog SET review_status = 'confirmed', reviewed_at = ? WHERE receipt_id = ? AND review_status = 'pending'",
+                    (
+                        "UPDATE receipt_backlog SET review_status = 'confirmed', "
+                        "reviewed_at = ? WHERE receipt_id = ? AND review_status = "
+                        "'pending'"
+                    ),
                     (now, receipt_id),
                 )
-            updated = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            updated = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             return self._build_receipt_out(conn, updated)
 
-    def get_manual_overrides(self, receipt_id: int) -> tuple[dict[str, Any], list[LineItem]]:
+    def get_manual_overrides(
+        self, receipt_id: int
+    ) -> tuple[dict[str, Any], list[LineItem]]:
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT manual_overrides_json FROM receipts WHERE id = ?",
@@ -1509,7 +1733,9 @@ class ReceiptRepository:
                     unit=r["unit"],
                     raw_line=r["raw_line"],
                     chunk_index=r["chunk_index"],
-                    variant_id=int(r["variant_id"]) if r["variant_id"] is not None else None,
+                    variant_id=int(r["variant_id"])
+                    if r["variant_id"] is not None
+                    else None,
                     canonical_name=r["canonical_name"],
                     item_type=r["item_type"] or "other",
                     normalization_status=r["normalization_status"] or "pending",
@@ -1537,8 +1763,12 @@ class ReceiptRepository:
             patch.merchant if "merchant" in patch.model_fields_set else existing.merchant,
             existing.raw_text,
         )
-        merchant_val = patch.merchant if "merchant" in patch.model_fields_set else existing.merchant
-        address_val = patch.address if "address" in patch.model_fields_set else existing.address
+        merchant_val = (
+            patch.merchant if "merchant" in patch.model_fields_set else existing.merchant
+        )
+        address_val = (
+            patch.address if "address" in patch.model_fields_set else existing.address
+        )
         store_key = (
             compute_restaurant_scope_key(merchant_val, address_val)
             if store_type == "restaurant"
@@ -1548,11 +1778,26 @@ class ReceiptRepository:
 
         now = _utc_now()
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             if row is None:
                 return None
-            existing_overrides = json.loads(row["manual_overrides_json"]) if row["manual_overrides_json"] else {}
-            header_fields = ("merchant", "address", "receipt_date", "subtotal", "tax", "fees", "total", "card_last4")
+            existing_overrides = (
+                json.loads(row["manual_overrides_json"])
+                if row["manual_overrides_json"]
+                else {}
+            )
+            header_fields = (
+                "merchant",
+                "address",
+                "receipt_date",
+                "subtotal",
+                "tax",
+                "fees",
+                "total",
+                "card_last4",
+            )
             any_changed = False
             for field in header_fields:
                 if field in patch.model_fields_set:
@@ -1610,37 +1855,83 @@ class ReceiptRepository:
                         ).fetchone()
                     elif ip.position is not None:
                         target = conn.execute(
-                            "SELECT * FROM line_items WHERE receipt_id = ? AND position = ?",
+                            (
+                                "SELECT * FROM line_items WHERE receipt_id = ? AND "
+                                "position = ?"
+                            ),
                             (receipt_id, ip.position),
                         ).fetchone()
                     if target is None:
                         continue
 
-                    supplied_name = ip.name if "name" in ip.model_fields_set and ip.name is not None else target["name"]
+                    supplied_name = (
+                        ip.name
+                        if "name" in ip.model_fields_set and ip.name is not None
+                        else target["name"]
+                    )
                     name_changed = supplied_name != target["name"]
                     supplied_canon = (
                         ip.canonical_name.strip()
-                        if "canonical_name" in ip.model_fields_set and ip.canonical_name and ip.canonical_name.strip()
+                        if "canonical_name" in ip.model_fields_set
+                        and ip.canonical_name
+                        and ip.canonical_name.strip()
                         else None
                     )
-                    canon_changed = supplied_canon is not None and supplied_canon != target["canonical_name"]
-                    name_edited = 1 if (name_changed or canon_changed or int(target["name_manually_edited"] or 0)) else 0
+                    canon_changed = (
+                        supplied_canon is not None
+                        and supplied_canon != target["canonical_name"]
+                    )
+                    name_edited = (
+                        1
+                        if (
+                            name_changed
+                            or canon_changed
+                            or int(target["name_manually_edited"] or 0)
+                        )
+                        else 0
+                    )
 
-                    supplied_price = ip.price if "price" in ip.model_fields_set else target["price"]
-                    price_changed = "price" in ip.model_fields_set and supplied_price != target["price"]
-                    price_edited = 1 if (price_changed or int(target["price_manually_edited"] or 0)) else 0
+                    supplied_price = (
+                        ip.price if "price" in ip.model_fields_set else target["price"]
+                    )
+                    price_changed = (
+                        "price" in ip.model_fields_set
+                        and supplied_price != target["price"]
+                    )
+                    price_edited = (
+                        1
+                        if (price_changed or int(target["price_manually_edited"] or 0))
+                        else 0
+                    )
 
                     if not (name_changed or price_changed or canon_changed):
                         continue
 
-                    conn.execute("UPDATE receipts SET is_manual_edit = 1 WHERE id = ?", (receipt_id,))
-                    effective_canon = supplied_canon or (supplied_name if name_changed else target["canonical_name"])
+                    conn.execute(
+                        "UPDATE receipts SET is_manual_edit = 1 WHERE id = ?",
+                        (receipt_id,),
+                    )
+                    effective_canon = supplied_canon or (
+                        supplied_name if name_changed else target["canonical_name"]
+                    )
                     raw_for_alias = target["ocr_name"] or target["name"]
 
-                    if supplied_canon is not None or (name_changed and supplied_name != raw_for_alias):
-                        p_cat = ip.parent_category if "parent_category" in ip.model_fields_set else target["parent_category"]
-                        sub_cat = ip.subcategory if "subcategory" in ip.model_fields_set else target["subcategory"]
-                        p_cat, sub_cat = flatten_hierarchy([x for x in (p_cat, sub_cat) if x])
+                    if supplied_canon is not None or (
+                        name_changed and supplied_name != raw_for_alias
+                    ):
+                        p_cat = (
+                            ip.parent_category
+                            if "parent_category" in ip.model_fields_set
+                            else target["parent_category"]
+                        )
+                        sub_cat = (
+                            ip.subcategory
+                            if "subcategory" in ip.model_fields_set
+                            else target["subcategory"]
+                        )
+                        p_cat, sub_cat = flatten_hierarchy(
+                            [x for x in (p_cat, sub_cat) if x]
+                        )
                         conn.execute(
                             """
                             UPDATE line_items SET
@@ -1648,7 +1939,8 @@ class ReceiptRepository:
                                 price = ?, price_manually_edited = ?,
                                 canonical_name = ?,
                                 item_type = ?, normalization_status = 'matched',
-                                parent_category = ?, subcategory = ?, restaurant_scope_key = ?
+                                parent_category = ?, subcategory = ?, restaurant_scope_key
+                                = ?
                             WHERE id = ?
                             """,
                             (
@@ -1691,20 +1983,33 @@ class ReceiptRepository:
                                 price = ?, price_manually_edited = ?
                             WHERE id = ?
                             """,
-                            (supplied_name, name_edited, supplied_price, price_edited, int(target["id"])),
+                            (
+                                supplied_name,
+                                name_edited,
+                                supplied_price,
+                                price_edited,
+                                int(target["id"]),
+                            ),
                         )
 
-            updated = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            updated = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             return self._build_receipt_out(conn, updated)
 
     def delete_receipt(self, receipt_id: int) -> str | None:
         with self._connect() as conn:
-            row = conn.execute("SELECT image_path FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            row = conn.execute(
+                "SELECT image_path FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             if row is None:
                 return None
             image_path = str(row["image_path"])
             conn.execute(
-                "UPDATE receipts SET dup_of_receipt_id = NULL WHERE dup_of_receipt_id = ?",
+                (
+                    "UPDATE receipts SET dup_of_receipt_id = NULL WHERE "
+                    "dup_of_receipt_id = ?"
+                ),
                 (receipt_id,),
             )
             conn.execute("DELETE FROM receipts WHERE id = ?", (receipt_id,))
@@ -1721,7 +2026,9 @@ class ReceiptRepository:
     def resolve_duplicate_keep_both(self, receipt_id: int) -> ReceiptOut | None:
         now = _utc_now()
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             if row is None:
                 return None
             conn.execute(
@@ -1735,7 +2042,9 @@ class ReceiptRepository:
                 """,
                 (now, receipt_id),
             )
-            updated = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            updated = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             return self._build_receipt_out(conn, updated)
 
     def list_backlog(
@@ -1767,13 +2076,17 @@ class ReceiptRepository:
                     continue
                 filtered_rows.append(r)
 
-            items: list[ReceiptOut] = [self._build_receipt_out(conn, r) for r in filtered_rows]
+            items: list[ReceiptOut] = [
+                self._build_receipt_out(conn, r) for r in filtered_rows
+            ]
             return BacklogOut(items=items, total=len(items), counts_by_reason=counts)
 
     def approve_backlog_receipt(self, receipt_id: int) -> ReceiptOut | None:
         now = _utc_now()
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             if row is None:
                 return None
             new_status = "amended" if int(row["is_manual_edit"] or 0) else "confirmed"
@@ -1790,7 +2103,8 @@ class ReceiptRepository:
             )
             conn.execute(
                 """
-                INSERT INTO receipt_backlog (receipt_id, reason, review_status, added_at, reviewed_at)
+                INSERT INTO receipt_backlog (receipt_id, reason, review_status, added_at,
+                reviewed_at)
                 VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(receipt_id) DO UPDATE SET
                     review_status = excluded.review_status,
@@ -1798,13 +2112,17 @@ class ReceiptRepository:
                 """,
                 (receipt_id, str(row["review_reason"] or "manual"), new_status, now, now),
             )
-            updated = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            updated = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             return self._build_receipt_out(conn, updated)
 
     def reject_backlog_receipt(self, receipt_id: int) -> ReceiptOut | None:
         now = _utc_now()
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             if row is None:
                 return None
             reason = str(row["review_reason"] or "rejected")
@@ -1821,7 +2139,8 @@ class ReceiptRepository:
             )
             conn.execute(
                 """
-                INSERT INTO receipt_backlog (receipt_id, reason, review_status, added_at, reviewed_at)
+                INSERT INTO receipt_backlog (receipt_id, reason, review_status, added_at,
+                reviewed_at)
                 VALUES (?, ?, 'rejected', ?, ?)
                 ON CONFLICT(receipt_id) DO UPDATE SET
                     review_status = 'rejected',
@@ -1829,13 +2148,17 @@ class ReceiptRepository:
                 """,
                 (receipt_id, reason, now, now),
             )
-            updated = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            updated = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             return self._build_receipt_out(conn, updated)
 
     def reopen_backlog_receipt(self, receipt_id: int) -> ReceiptOut | None:
         now = _utc_now()
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             if row is None:
                 return None
             reason = str(row["review_reason"] or "low_confidence")
@@ -1852,7 +2175,8 @@ class ReceiptRepository:
             )
             conn.execute(
                 """
-                INSERT INTO receipt_backlog (receipt_id, reason, review_status, added_at, reviewed_at)
+                INSERT INTO receipt_backlog (receipt_id, reason, review_status, added_at,
+                reviewed_at)
                 VALUES (?, ?, 'pending', ?, NULL)
                 ON CONFLICT(receipt_id) DO UPDATE SET
                     review_status = 'pending',
@@ -1860,20 +2184,28 @@ class ReceiptRepository:
                 """,
                 (receipt_id, reason, now),
             )
-            updated = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            updated = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             return self._build_receipt_out(conn, updated)
 
-    def flag_missing_image(self, receipt_id: int, missing: bool = True) -> ReceiptOut | None:
+    def flag_missing_image(
+        self, receipt_id: int, missing: bool = True
+    ) -> ReceiptOut | None:
         now = _utc_now()
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             if row is None:
                 return None
             conn.execute(
                 "UPDATE receipts SET missing_image = ?, updated_at = ? WHERE id = ?",
                 (1 if missing else 0, now, receipt_id),
             )
-            updated = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            updated = conn.execute(
+                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+            ).fetchone()
             return self._build_receipt_out(conn, updated)
 
     def list_all_receipt_image_paths(self) -> list[tuple[int, str, bool]]:
@@ -1881,15 +2213,25 @@ class ReceiptRepository:
             rows = conn.execute(
                 "SELECT id, image_path, missing_image FROM receipts ORDER BY id ASC"
             ).fetchall()
-            return [(int(r["id"]), str(r["image_path"]), bool(r["missing_image"])) for r in rows]
+            return [
+                (int(r["id"]), str(r["image_path"]), bool(r["missing_image"]))
+                for r in rows
+            ]
 
     def refresh_suggested_aliases(self) -> list[SuggestedAliasOut]:
         now = _utc_now()
         with self._connect() as conn:
-            edit_rows = conn.execute("SELECT * FROM manual_alias_edits ORDER BY id ASC").fetchall()
-            alias_rows = conn.execute("SELECT store_key, shorthand_norm FROM store_aliases").fetchall()
+            edit_rows = conn.execute(
+                "SELECT * FROM manual_alias_edits ORDER BY id ASC"
+            ).fetchall()
+            alias_rows = conn.execute(
+                "SELECT store_key, shorthand_norm FROM store_aliases"
+            ).fetchall()
             dismissed_rows = conn.execute(
-                "SELECT store_key, shorthand_norm FROM suggested_aliases WHERE status IN ('dismissed', 'declined', 'promoted')"
+                (
+                    "SELECT store_key, shorthand_norm FROM suggested_aliases WHERE "
+                    "status IN ('dismissed', 'declined', 'promoted')"
+                )
             ).fetchall()
 
             events = [
@@ -1899,13 +2241,19 @@ class ReceiptRepository:
                     raw_name=str(r["raw_name"]),
                     shorthand_norm=str(r["shorthand_norm"]),
                     canonical_name=str(r["canonical_name"]),
-                    variant_id=int(r["variant_id"]) if r["variant_id"] is not None else None,
+                    variant_id=int(r["variant_id"])
+                    if r["variant_id"] is not None
+                    else None,
                     item_type=r["item_type"] or "other",
                 )
                 for r in edit_rows
             ]
-            existing_aliases = frozenset((str(r["store_key"]), str(r["shorthand_norm"])) for r in alias_rows)
-            dismissed = frozenset((str(r["store_key"]), str(r["shorthand_norm"])) for r in dismissed_rows)
+            existing_aliases = frozenset(
+                (str(r["store_key"]), str(r["shorthand_norm"])) for r in alias_rows
+            )
+            dismissed = frozenset(
+                (str(r["store_key"]), str(r["shorthand_norm"])) for r in dismissed_rows
+            )
 
             candidates = find_alias_promotion_candidate(
                 events,
@@ -1918,12 +2266,20 @@ class ReceiptRepository:
                 for cand in candidates
             }
             pending_rows = conn.execute(
-                "SELECT id, store_key, shorthand_norm, suggested_name FROM suggested_aliases WHERE status = 'pending'"
+                (
+                    "SELECT id, store_key, shorthand_norm, suggested_name FROM "
+                    "suggested_aliases WHERE status = 'pending'"
+                )
             ).fetchall()
             stale_ids = [
                 int(r["id"])
                 for r in pending_rows
-                if (str(r["store_key"] or "*"), str(r["shorthand_norm"]), str(r["suggested_name"])) not in active_keys
+                if (
+                    str(r["store_key"] or "*"),
+                    str(r["shorthand_norm"]),
+                    str(r["suggested_name"]),
+                )
+                not in active_keys
             ]
             if stale_ids:
                 placeholders = ",".join("?" for _ in stale_ids)
@@ -1961,7 +2317,9 @@ class ReceiptRepository:
                 )
             return self._list_suggested_aliases_conn(conn)
 
-    def _list_suggested_aliases_conn(self, conn: sqlite3.Connection) -> list[SuggestedAliasOut]:
+    def _list_suggested_aliases_conn(
+        self, conn: sqlite3.Connection
+    ) -> list[SuggestedAliasOut]:
         rows = conn.execute(
             "SELECT * FROM suggested_aliases WHERE status = 'pending' ORDER BY id DESC"
         ).fetchall()
@@ -2025,7 +2383,8 @@ class ReceiptRepository:
                 existing_var = conn.execute(
                     """
                     SELECT id FROM canonical_variants
-                    WHERE LOWER(canonical_name) = LOWER(?) AND item_type = ? AND COALESCE(restaurant_scope_key, '') = COALESCE(?, '')
+                    WHERE LOWER(canonical_name) = LOWER(?) AND item_type = ? AND
+                    COALESCE(restaurant_scope_key, '') = COALESCE(?, '')
                     """,
                     (suggested_name, item_type, scope),
                 ).fetchone()
@@ -2056,24 +2415,34 @@ class ReceiptRepository:
 
             conn.execute(
                 """
-                INSERT INTO store_aliases (store_key, shorthand_norm, shorthand_raw, variant_id, source, created_at)
+                INSERT INTO store_aliases (store_key, shorthand_norm, shorthand_raw,
+                variant_id, source, created_at)
                 VALUES (?, ?, ?, ?, 'promoted', ?)
                 ON CONFLICT(store_key, shorthand_norm)
-                DO UPDATE SET shorthand_raw = excluded.shorthand_raw, variant_id = excluded.variant_id, source = excluded.source
+                DO UPDATE SET shorthand_raw = excluded.shorthand_raw, variant_id =
+                excluded.variant_id, source = excluded.source
                 """,
-                (norm_store_key, shorthand_norm, shorthand_sample.strip(), variant_id, now),
+                (
+                    norm_store_key,
+                    shorthand_norm,
+                    shorthand_sample.strip(),
+                    variant_id,
+                    now,
+                ),
             )
             conn.execute(
                 """
                 UPDATE suggested_aliases
-                SET status = 'promoted', promoted_variant_id = ?, variant_id = ?, updated_at = ?
+                SET status = 'promoted', promoted_variant_id = ?, variant_id = ?,
+                updated_at = ?
                 WHERE id = ? AND status = 'pending'
                 """,
                 (variant_id, variant_id, now, suggestion_id),
             )
             alias_row = conn.execute(
                 """
-                SELECT a.*, v.canonical_name, v.item_type, v.parent_category, v.subcategory, v.restaurant_scope_key
+                SELECT a.*, v.canonical_name, v.item_type, v.parent_category,
+                v.subcategory, v.restaurant_scope_key
                 FROM store_aliases a
                 JOIN canonical_variants v ON v.id = a.variant_id
                 WHERE a.store_key = ? AND a.shorthand_norm = ?
@@ -2086,7 +2455,10 @@ class ReceiptRepository:
         now = _utc_now()
         with self._connect() as conn:
             cur = conn.execute(
-                "UPDATE suggested_aliases SET status = 'dismissed', updated_at = ? WHERE id = ?",
+                (
+                    "UPDATE suggested_aliases SET status = 'dismissed', updated_at = ? "
+                    "WHERE id = ?"
+                ),
                 (now, suggestion_id),
             )
             return cur.rowcount > 0
@@ -2128,7 +2500,9 @@ def _summarize_batch_counts(item_rows: Sequence[Mapping[str, Any]]) -> BatchCoun
     )
 
 
-def _row_to_batch_out(row: Mapping[str, Any], item_rows: Sequence[Mapping[str, Any]]) -> BatchOut:
+def _row_to_batch_out(
+    row: Mapping[str, Any], item_rows: Sequence[Mapping[str, Any]]
+) -> BatchOut:
     items = [_row_to_batch_item(r) for r in item_rows]
     counts = _summarize_batch_counts(item_rows)
     return BatchOut(

@@ -14,7 +14,15 @@ from rana.storage import ReceiptRepository, UnsupportedMediaError
 
 _IGNORED_FILENAMES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
 _BLOCKED_SYSTEM_DIRS = frozenset(
-    {Path("/"), Path("/etc"), Path("/proc"), Path("/sys"), Path("/dev"), Path("/boot"), Path("/root")}
+    {
+        Path("/"),
+        Path("/etc"),
+        Path("/proc"),
+        Path("/sys"),
+        Path("/dev"),
+        Path("/boot"),
+        Path("/root"),
+    }
 )
 
 
@@ -35,12 +43,15 @@ def is_ignored_batch_entry(name: str) -> bool:
 def discover_batch_files(folder_path: Path) -> tuple[tuple[str, str], ...]:
     """Deterministically discover files in a folder, ignoring OS metadata and __MACOSX."""
     if not folder_path.exists() or not folder_path.is_dir():
-        raise BatchFolderError(f"Batch folder does not exist or is not a directory: {folder_path}")
+        raise BatchFolderError(
+            f"Batch folder does not exist or is not a directory: {folder_path}"
+        )
 
     discovered: list[tuple[str, str]] = []
     for root, dirnames, filenames in os.walk(folder_path, followlinks=False):
         dirnames[:] = sorted(
-            d for d in dirnames
+            d
+            for d in dirnames
             if not is_ignored_batch_entry(d) and not (Path(root) / d).is_symlink()
         )
         for fname in sorted(filenames):
@@ -54,7 +65,9 @@ def discover_batch_files(folder_path: Path) -> tuple[tuple[str, str], ...]:
     return tuple(discovered)
 
 
-def classify_batch_outcome(receipt: ReceiptOut, created: bool) -> tuple[BatchItemStatus, str | None]:
+def classify_batch_outcome(
+    receipt: ReceiptOut, created: bool
+) -> tuple[BatchItemStatus, str | None]:
     """Classify a pipeline result into a deterministic batch item status."""
     if not created:
         return "duplicate", f"Duplicate of receipt #{receipt.id}"
@@ -95,7 +108,9 @@ class BatchRunner:
     def _ensure_worker_locked(self) -> None:
         if self._worker is None or not self._worker.is_alive():
             self._stop_event.clear()
-            self._worker = threading.Thread(target=self._run_loop, name="rana-batch-worker", daemon=True)
+            self._worker = threading.Thread(
+                target=self._run_loop, name="rana-batch-worker", daemon=True
+            )
             self._worker.start()
 
     def enqueue(self, batch_id: int) -> None:
@@ -109,20 +124,29 @@ class BatchRunner:
         try:
             target = Path(folder_path).expanduser().resolve(strict=True)
         except OSError as exc:
-            raise BatchFolderError(f"Batch folder does not exist or is not accessible: {folder_path}") from exc
+            raise BatchFolderError(
+                f"Batch folder does not exist or is not accessible: {folder_path}"
+            ) from exc
         if not target.is_dir():
             raise BatchFolderError(f"Batch folder is not a directory: {folder_path}")
         if self.batch_root_dir is not None:
             try:
                 allowed_root = self.batch_root_dir.expanduser().resolve(strict=True)
             except OSError as exc:
-                raise BatchFolderError(f"Configured batch root directory is not accessible: {self.batch_root_dir}") from exc
+                raise BatchFolderError(
+                    (
+                        f"Configured batch root directory is not accessible: "
+                        f"{self.batch_root_dir}"
+                    )
+                ) from exc
             if not target.is_relative_to(allowed_root):
                 raise BatchFolderError(f"Batch folder must be inside {allowed_root}")
         elif target in _BLOCKED_SYSTEM_DIRS:
             raise BatchFolderError(f"Refusing to scan system directory: {target}")
         files = discover_batch_files(target)
-        batch = self.repo.create_batch(folder_path=str(target), provider=provider, files=files)
+        batch = self.repo.create_batch(
+            folder_path=str(target), provider=provider, files=files
+        )
         if batch.counts.pending > 0:
             self.enqueue(batch.id)
         return batch

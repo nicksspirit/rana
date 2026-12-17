@@ -36,9 +36,7 @@ def create_alias(
     if payload.hierarchy_levels:
         parent, sub = flatten_hierarchy(payload.hierarchy_levels)
     else:
-        parent, sub = parse_hierarchy_path(
-            [payload.parent_category, payload.subcategory]
-        )
+        parent, sub = parse_hierarchy_path([payload.parent_category, payload.subcategory])
     try:
         variant = repo.get_or_create_canonical_variant(
             canonical_name=payload.canonical_name,
@@ -94,9 +92,7 @@ def create_variant(
     if payload.hierarchy_levels:
         parent, sub = flatten_hierarchy(payload.hierarchy_levels)
     else:
-        parent, sub = parse_hierarchy_path(
-            [payload.parent_category, payload.subcategory]
-        )
+        parent, sub = parse_hierarchy_path([payload.parent_category, payload.subcategory])
     try:
         return repo.get_or_create_canonical_variant(
             canonical_name=payload.canonical_name,
@@ -131,7 +127,9 @@ def list_suggested_aliases(
     return {"suggestions": suggestions, "total": len(suggestions)}
 
 
-@router.post("/api/aliases/suggestions/{suggestion_id}/promote", response_model=StoreAliasOut)
+@router.post(
+    "/api/aliases/suggestions/{suggestion_id}/promote", response_model=StoreAliasOut
+)
 def promote_suggested_alias(
     suggestion_id: int,
     repo: ReceiptRepository = Depends(get_repo),
@@ -139,7 +137,9 @@ def promote_suggested_alias(
 ) -> StoreAliasOut:
     alias = repo.promote_suggested_alias(suggestion_id, embedder=pipe.embedder)
     if alias is None:
-        raise HTTPException(status_code=404, detail=f"Suggested alias {suggestion_id} not found")
+        raise HTTPException(
+            status_code=404, detail=f"Suggested alias {suggestion_id} not found"
+        )
     return alias
 
 
@@ -150,5 +150,7 @@ def dismiss_suggested_alias(
 ) -> dict[str, object]:
     dismissed = repo.dismiss_suggested_alias(suggestion_id)
     if not dismissed:
-        raise HTTPException(status_code=404, detail=f"Suggested alias {suggestion_id} not found")
+        raise HTTPException(
+            status_code=404, detail=f"Suggested alias {suggestion_id} not found"
+        )
     return {"dismissed": True, "id": suggestion_id}

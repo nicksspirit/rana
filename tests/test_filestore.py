@@ -61,7 +61,9 @@ class _FakeS3Client:
         Prefix: str = "",
         ContinuationToken: str | None = None,
     ) -> dict[str, Any]:
-        matching = sorted(k for (b, k) in self.objects if b == Bucket and k.startswith(Prefix))
+        matching = sorted(
+            k for (b, k) in self.objects if b == Bucket and k.startswith(Prefix)
+        )
         if ContinuationToken is None and len(matching) > 1:
             return {
                 "Contents": [{"Key": matching[0]}],
@@ -130,7 +132,9 @@ def test_s3_file_store_with_fake_client_and_not_found() -> None:
 
 
 def test_build_file_store_strategy_selection(tmp_path: Path) -> None:
-    local = build_file_store(Settings(image_dir=tmp_path / "imgs", storage_backend="local"))
+    local = build_file_store(
+        Settings(image_dir=tmp_path / "imgs", storage_backend="local")
+    )
     assert isinstance(local, LocalFileStore)
 
     s3 = build_file_store(
@@ -150,7 +154,9 @@ def test_build_file_store_strategy_selection(tmp_path: Path) -> None:
         build_file_store(Settings(storage_backend="s3", s3_bucket=None))
 
 
-def test_m1_to_m2_sqlite_migration_preserves_existing_data_and_zero_blobs(tmp_path: Path) -> None:
+def test_m1_to_m2_sqlite_migration_preserves_existing_data_and_zero_blobs(
+    tmp_path: Path,
+) -> None:
     db_path = tmp_path / "legacy_m1.db"
     with sqlite3.connect(db_path) as conn:
         conn.executescript(
@@ -232,7 +238,9 @@ def test_m1_to_m2_sqlite_migration_preserves_existing_data_and_zero_blobs(tmp_pa
     with sqlite3.connect(db_path) as conn:
         tables = {
             row[0]
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
         }
         assert {
             "receipts",
@@ -248,7 +256,9 @@ def test_m1_to_m2_sqlite_migration_preserves_existing_data_and_zero_blobs(tmp_pa
 
         rec_row = conn.execute("SELECT ocr_total FROM receipts WHERE id = 1").fetchone()
         assert rec_row == (19.99,)
-        item_row = conn.execute("SELECT ocr_name, ocr_price FROM line_items WHERE receipt_id = 1").fetchone()
+        item_row = conn.execute(
+            "SELECT ocr_name, ocr_price FROM line_items WHERE receipt_id = 1"
+        ).fetchone()
         assert item_row == ("ORGANIC MILK", 5.49)
 
         for tbl in tables:

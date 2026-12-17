@@ -14,7 +14,9 @@ function fmtMoney(val) {
 
 function fmtUnitMoney(val, unit) {
   if (val === null || val === undefined || Number.isNaN(Number(val))) return "not comparable";
-  return `$${Number(val).toFixed(2)} / ${escapeHtml(unit || "unit")}`;
+  const num = Number(val);
+  const digits = Math.abs(num) < 1 ? 4 : 2;
+  return `$${num.toFixed(digits)} / ${escapeHtml(unit || "unit")}`;
 }
 
 export function renderDashboardView(container, data) {
@@ -158,9 +160,13 @@ export function renderDashboardView(container, data) {
                       v.item_type !== "grocery" || !pred
                         ? `<span class="mono-meta">--</span>`
                         : pred.status === "ready"
-                          ? `<span class="num">${fmtMoney(pred.predicted_price)}</span> <span class="mono-meta">(${escapeHtml(pred.trend)})</span>`
+                          ? `<span class="num">${pred.base_unit ? fmtUnitMoney(pred.predicted_price, pred.base_unit) : fmtMoney(pred.predicted_price)}</span> <span class="mono-meta">(${escapeHtml(pred.trend)})</span>`
                           : `<span class="mono-meta">not enough data</span>`;
                     const hier = [v.parent_category, v.subcategory].filter(Boolean).join(" > ");
+                    const medianHtml =
+                      v.median_per_unit_price !== null && v.median_per_unit_price !== undefined
+                        ? fmtUnitMoney(v.median_per_unit_price, v.base_unit)
+                        : fmtMoney(v.median_price);
                     return `
                       <tr>
                         <td>
@@ -168,7 +174,7 @@ export function renderDashboardView(container, data) {
                           <div class="mono-meta">${escapeHtml(v.item_type)}${hier ? ` · ${escapeHtml(hier)}` : ""}</div>
                         </td>
                         <td class="num">${v.purchase_count}</td>
-                        <td class="num">${fmtMoney(v.median_price)}</td>
+                        <td class="num">${medianHtml}</td>
                         <td class="num">${fmtMoney(v.min_price)} / ${fmtMoney(v.max_price)}</td>
                         <td>${escapeHtml((v.stores || []).join(", ") || "--")}</td>
                         <td>${escapeHtml(v.most_expensive_store || "--")}</td>

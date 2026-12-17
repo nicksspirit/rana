@@ -316,7 +316,7 @@ def test_grocery_predictions_window_min_buys_and_non_grocery_exclusion() -> None
     assert v_map["milk 1gal"]["status"] == "ready"
     assert v_map["milk 1gal"]["base_unit"] == "fl oz"
     assert v_map["milk 1gal"]["predicted_price"] == pytest.approx(
-        round(7.00 / 128.0, 2), abs=0.01
+        round(7.00 / 128.0, 4), abs=1e-4
     )
     assert v_map["milk 1gal"]["trend"] == "up"
 
@@ -325,3 +325,125 @@ def test_grocery_predictions_window_min_buys_and_non_grocery_exclusion() -> None
 
     assert p_map["milk"]["status"] == "ready"
     assert p_map["milk"]["predicted_price"] == pytest.approx(7.00, abs=0.01)
+
+
+def test_negative_discounts_partial_none_and_quantity_pack_size() -> None:
+    receipts = [
+        _receipt(
+            1,
+            merchant="Safeway # 10",
+            receipt_date="2026-03-01",
+            total=10.0,
+            items=[
+                LineItem(
+                    name="ORG MLK 1GAL",
+                    canonical_name="1-gallon organic milk",
+                    variant_id=1,
+                    item_type="grocery",
+                    parent_category="Milk",
+                    price=10.0,
+                    quantity=2.0,
+                    unit=None,
+                ),
+                LineItem(
+                    name="COUPON MILK",
+                    canonical_name="1-gallon organic milk",
+                    variant_id=1,
+                    item_type="grocery",
+                    parent_category="milk",
+                    price=-2.0,
+                ),
+            ],
+        ),
+        _receipt(
+            2,
+            merchant="SAFEWAY",
+            receipt_date="2026-03-02",
+            total=None,
+            status="partial",
+            items=[
+                LineItem(
+                    name="ORG MLK 1GAL",
+                    canonical_name="1-gallon organic milk",
+                    variant_id=1,
+                    item_type="grocery",
+                    parent_category="Milk",
+                    price=6.0,
+                    quantity=1.0,
+                    unit="gal",
+                )
+            ],
+        ),
+        _receipt(
+            3,
+            merchant="Safeway",
+            receipt_date="unknown-date",
+            total=12.0,
+            items=[
+                LineItem(
+                    name="ORG MLK 1GAL",
+                    canonical_name="1-gallon organic milk",
+                    variant_id=1,
+                    item_type="grocery",
+                    parent_category="Milk",
+                    price=12.0,
+                    quantity=1.0,
+                    unit="gal",
+                )
+            ],
+        ),
+    ]
+    # Whitespace-only date filter should not drop undated receipts
+    summary = compute_dashboard_summary(receipts, date_from="   ", date_to=" ")
+    assert summary["receipt_count"] == 3
+    # average_receipt ignores total=None partial receipt: (10 + 12) / 2 = 11.0
+    assert summary["average_receipt"] == pytest.approx(11.0, abs=0.01)
+    assert summary["store_counts"] == {"Safeway": 3}
+
+    variants = compute_variant_stats(receipts)
+    assert len(variants) == 1
+    milk = variants[0]
+    # Negative coupon line excluded from purchase_count; 2x1gal = 256 fl oz -> 10/256
+    assert milk["purchase_count"] == 3
+    assert milk["min_price"] == 6.0
+    assert milk["median_per_unit_price"] == pytest.approx(6.0 / 128.0, abs=1e-4)
+
+    parents = compute_parent_analytics(receipts)
+    assert len(parents["parents"]) == 1
+    p_milk = parents["parents"][0]
+    assert p_milk["purchase_count"] == 3
+    # Net spend includes -2.0 coupon: 10 - 2 + 6 + 12 = 26.0
+    assert p_milk["total_spend"] == pytest.approx(26.0, abs=0.01)
+
+    preds = compute_grocery_predictions(receipts)
+    assert preds["variants"][0]["status"] == "ready"
+    assert preds["variants"][0]["base_unit"] == "fl oz"
+
+
+def test_unconvertible_only_parent_prediction_and_not_comparable() -> None:
+    receipts = [
+        _receipt(
+            idx,
+            merchant="Local Market",
+            store_type="other",
+            receipt_date=f"2026-03-0{idx}",
+            items=[
+                LineItem(
+                    name="BUNCH KALE",
+                    canonical_name="kale bunch",
+                    variant_id=9,
+                    item_type="grocery",
+                    parent_category="greens",
+                    price=float(idx + 1),
+                    quantity=1.0,
+                    unit="bunch",
+                )
+            ],
+        )
+        for idx in range(1, 5)
+    ]
+    parents = compute_parent_analytics(receipts)
+    assert parents["parents"][0]["unit_comparison_status"] == "not comparable"
+    preds = compute_grocery_predictions(receipts)
+    assert preds["parents"][0]["status"] == "ready"
+    assert preds["parents"][0]["predicted_price"] == pytest.approx(3.5, abs=0.01)

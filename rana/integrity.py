@@ -50,7 +50,9 @@ _STREET_ABBREVS: dict[str, str] = {
     "southwest": "sw",
 }
 
-_NON_STREET_PREFIXES = frozenset({"store", "loc", "location", "unit", "branch", "ste", "suite"})
+_NON_STREET_PREFIXES = frozenset(
+    {"store", "loc", "location", "unit", "branch", "ste", "suite"}
+)
 
 _DATE_FORMATS: tuple[str, ...] = (
     "%Y-%m-%d",
@@ -118,7 +120,8 @@ class ReviewDecision:
 
 
 def normalize_address_key(address: str | None) -> str | None:
-    """Normalize a physical street address; return None for store-number-only or city-only lines."""
+    """Normalize a physical street address; return None for store-number-only or city-only
+    lines."""
     if not address or not address.strip():
         return None
     primary = address.split(",", 1)[0].strip() if "," in address else address.strip()
@@ -132,7 +135,12 @@ def normalize_address_key(address: str | None) -> str | None:
         return None
     # Reject bare "12345" or "97205 OR" style zip/state fragments
     rest = tokens[1:]
-    if len(tokens) == 2 and len(tokens[0]) == 5 and len(tokens[1]) == 2 and tokens[1].isalpha():
+    if (
+        len(tokens) == 2
+        and len(tokens[0]) == 5
+        and len(tokens[1]) == 2
+        and tokens[1].isalpha()
+    ):
         return None
     if not any(re.search(r"[a-z]{2,}", t) for t in rest):
         return None
@@ -192,7 +200,9 @@ def evaluate_duplicate_check(
                 duplicate_of_id=cand.id,
                 skip_reason=None,
             )
-    return DuplicateCheckResult(status="checked_clear", duplicate_of_id=None, skip_reason=None)
+    return DuplicateCheckResult(
+        status="checked_clear", duplicate_of_id=None, skip_reason=None
+    )
 
 
 def _extract_item_price(item: LineItem | Mapping[str, Any]) -> float | None:
@@ -227,31 +237,48 @@ def evaluate_totals_mismatch(
         items_sum = round(sum(priced), 2)
         computed_items_total = round(items_sum + tax_val + fees_val, 2)
         if abs(computed_items_total - float(total)) <= tolerance:
-            return TotalsCheckResult(mismatch=False, reason=None, computed_sum=computed_items_total)
+            return TotalsCheckResult(
+                mismatch=False, reason=None, computed_sum=computed_items_total
+            )
         if subtotal is not None:
             sub_val = float(subtotal)
             computed_sub_total = round(sub_val + tax_val + fees_val, 2)
-            if abs(items_sum - sub_val) <= tolerance and abs(computed_sub_total - float(total)) <= tolerance:
-                return TotalsCheckResult(mismatch=False, reason=None, computed_sum=computed_sub_total)
+            if (
+                abs(items_sum - sub_val) <= tolerance
+                and abs(computed_sub_total - float(total)) <= tolerance
+            ):
+                return TotalsCheckResult(
+                    mismatch=False, reason=None, computed_sum=computed_sub_total
+                )
         delta = abs(computed_items_total - float(total))
         return TotalsCheckResult(
             mismatch=True,
-            reason=f"Items + tax/fees ({computed_items_total:.2f}) differs from total ({float(total):.2f}) by {delta:.2f}",
+            reason=(
+                f"Items + tax/fees ({computed_items_total:.2f}) differs from "
+                f"total ({float(total):.2f}) by {delta:.2f}"
+            ),
             computed_sum=computed_items_total,
         )
 
     if subtotal is not None:
         computed_sub_total = round(float(subtotal) + tax_val + fees_val, 2)
         if abs(computed_sub_total - float(total)) <= tolerance:
-            return TotalsCheckResult(mismatch=False, reason=None, computed_sum=computed_sub_total)
+            return TotalsCheckResult(
+                mismatch=False, reason=None, computed_sum=computed_sub_total
+            )
         delta = abs(computed_sub_total - float(total))
         return TotalsCheckResult(
             mismatch=True,
-            reason=f"Subtotal + tax/fees ({computed_sub_total:.2f}) differs from total ({float(total):.2f}) by {delta:.2f}",
+            reason=(
+                f"Subtotal + tax/fees ({computed_sub_total:.2f}) differs from "
+                f"total ({float(total):.2f}) by {delta:.2f}"
+            ),
             computed_sum=computed_sub_total,
         )
 
-    return TotalsCheckResult(mismatch=False, reason=None, computed_sum=round(float(total), 2))
+    return TotalsCheckResult(
+        mismatch=False, reason=None, computed_sum=round(float(total), 2)
+    )
 
 
 def apply_sticky_edits(
@@ -259,8 +286,18 @@ def apply_sticky_edits(
     manual_fields: Mapping[str, Any],
     manual_items: Sequence[LineItem],
 ) -> ReceiptExtraction:
-    """Re-apply human-edited receipt fields and manually locked line items onto fresh OCR output."""
-    header_keys = ("merchant", "address", "receipt_date", "subtotal", "tax", "fees", "total", "card_last4")
+    """Re-apply human-edited receipt fields and manually locked line items onto fresh OCR
+    output."""
+    header_keys = (
+        "merchant",
+        "address",
+        "receipt_date",
+        "subtotal",
+        "tax",
+        "fees",
+        "total",
+        "card_last4",
+    )
     updates: dict[str, Any] = {}
     for key in header_keys:
         if key in manual_fields:
@@ -280,10 +317,14 @@ def apply_sticky_edits(
             fresh_it = fresh_items[pos] if pos < len(fresh_items) else None
             if manual_it is not None and fresh_it is not None:
                 item_updates: dict[str, Any] = {
-                    "name": manual_it.name if manual_it.name_manually_edited else fresh_it.name,
+                    "name": manual_it.name
+                    if manual_it.name_manually_edited
+                    else fresh_it.name,
                     "ocr_name": fresh_it.name,
                     "name_manually_edited": manual_it.name_manually_edited,
-                    "price": manual_it.price if manual_it.price_manually_edited else fresh_it.price,
+                    "price": manual_it.price
+                    if manual_it.price_manually_edited
+                    else fresh_it.price,
                     "ocr_price": fresh_it.price,
                     "price_manually_edited": manual_it.price_manually_edited,
                 }
@@ -365,10 +406,14 @@ def compute_ocr_confidence(
     if priced:
         score += 0.20
     if extraction.line_items:
-        known = sum(1 for it in extraction.line_items if it.normalization_status != "unknown")
+        known = sum(
+            1 for it in extraction.line_items if it.normalization_status != "unknown"
+        )
         score += 0.10 * (known / len(extraction.line_items))
     if box_confidences:
-        mean_box = sum(max(0.0, min(1.0, float(c))) for c in box_confidences) / len(box_confidences)
+        mean_box = sum(max(0.0, min(1.0, float(c))) for c in box_confidences) / len(
+            box_confidences
+        )
         score = 0.7 * score + 0.3 * mean_box
     return round(min(1.0, max(0.0, score)), 4)
 
@@ -383,11 +428,23 @@ def evaluate_review_routing(
     confidence_threshold: float = 0.75,
 ) -> ReviewDecision:
     if status == "unreadable":
-        return ReviewDecision(needs_review=True, review_reason="unreadable", excluded_from_stats=True)
+        return ReviewDecision(
+            needs_review=True, review_reason="unreadable", excluded_from_stats=True
+        )
     if confidence is not None and confidence < confidence_threshold:
-        return ReviewDecision(needs_review=True, review_reason="low_confidence", excluded_from_stats=True)
+        return ReviewDecision(
+            needs_review=True, review_reason="low_confidence", excluded_from_stats=True
+        )
     if totals_mismatch:
-        return ReviewDecision(needs_review=True, review_reason="totals_mismatch", excluded_from_stats=True)
+        return ReviewDecision(
+            needs_review=True, review_reason="totals_mismatch", excluded_from_stats=True
+        )
     if duplicate_status == "suspected_duplicate":
-        return ReviewDecision(needs_review=True, review_reason="suspected_duplicate", excluded_from_stats=True)
-    return ReviewDecision(needs_review=False, review_reason=None, excluded_from_stats=False)
+        return ReviewDecision(
+            needs_review=True,
+            review_reason="suspected_duplicate",
+            excluded_from_stats=True,
+        )
+    return ReviewDecision(
+        needs_review=False, review_reason=None, excluded_from_stats=False
+    )

@@ -141,21 +141,33 @@ def _format_money(val: float | None) -> str | None:
 def _matches_line_item(norm: str, line_norm: str, receipt: ReceiptOut) -> bool:
     for item in receipt.line_items:
         item_name = _norm_match(item.name)
-        if item_name and len(item_name) >= 3 and (
-            item_name in line_norm or item_name in norm or (len(norm) >= 4 and norm in item_name)
+        if (
+            item_name
+            and len(item_name) >= 3
+            and (
+                item_name in line_norm
+                or item_name in norm
+                or (len(norm) >= 4 and norm in item_name)
+            )
         ):
             return True
         if item.raw_line:
             raw_norm = _norm_match(item.raw_line)
-            if raw_norm and (raw_norm == line_norm or (len(norm) >= 4 and norm in raw_norm)):
+            if raw_norm and (
+                raw_norm == line_norm or (len(norm) >= 4 and norm in raw_norm)
+            ):
                 return True
         item_price = _format_money(item.price)
-        if item_price is not None and re.fullmatch(r"\$?\s*" + re.escape(item_price) + r"\s*-?", norm):
+        if item_price is not None and re.fullmatch(
+            r"\$?\s*" + re.escape(item_price) + r"\s*-?", norm
+        ):
             return True
     return False
 
 
-def _classify_highlight_kind(box_text: str, line_text: str, receipt: ReceiptOut) -> HighlightKind:
+def _classify_highlight_kind(
+    box_text: str, line_text: str, receipt: ReceiptOut
+) -> HighlightKind:
     norm = _norm_match(box_text)
     if not norm:
         return "text"
@@ -166,11 +178,14 @@ def _classify_highlight_kind(box_text: str, line_text: str, receipt: ReceiptOut)
 
     total_str = _format_money(receipt.total)
     if total_str is not None:
-        if re.search(r"\b(?:total|balance|amount\s+due|payment\s+amount)\b", line_norm) and not _NON_TOTAL_QUALIFIER_RE.search(
-            line_norm
-        ):
+        if re.search(
+            r"\b(?:total|balance|amount\s+due|payment\s+amount)\b", line_norm
+        ) and not _NON_TOTAL_QUALIFIER_RE.search(line_norm):
             return "total"
-        if re.fullmatch(r"\$?\s*" + re.escape(total_str) + r"\s*-?", norm) and line_norm == norm:
+        if (
+            re.fullmatch(r"\$?\s*" + re.escape(total_str) + r"\s*-?", norm)
+            and line_norm == norm
+        ):
             return "total"
 
     tax_str = _format_money(receipt.tax)
@@ -190,7 +205,11 @@ def _classify_highlight_kind(box_text: str, line_text: str, receipt: ReceiptOut)
     if receipt.address:
         addr_norm = _norm_match(receipt.address)
         addr_parts = [p.strip() for p in addr_norm.split(",") if len(p.strip()) >= 4]
-        if addr_norm in norm or (len(norm) >= 5 and norm in addr_norm) or any(p in norm for p in addr_parts):
+        if (
+            addr_norm in norm
+            or (len(norm) >= 5 and norm in addr_norm)
+            or any(p in norm for p in addr_parts)
+        ):
             return "address"
 
     if _matches_line_item(norm, line_norm, receipt):
@@ -203,7 +222,9 @@ def _classify_highlight_kind(box_text: str, line_text: str, receipt: ReceiptOut)
             if (
                 m_norm in line_norm
                 or m_norm in norm
-                or any(re.search(r"\b" + re.escape(tok) + r"\b", norm) for tok in m_tokens)
+                or any(
+                    re.search(r"\b" + re.escape(tok) + r"\b", norm) for tok in m_tokens
+                )
             ):
                 return "merchant"
 
@@ -214,7 +235,7 @@ def build_highlight_boxes(
     raw_boxes: Sequence[Mapping[str, Any]],
     receipt: ReceiptOut,
 ) -> list[HighlightBox]:
-    """Group OCR boxes into visual lines, strip word-split PII, and classify highlights."""
+    """Group OCR boxes into visual lines, strip PII, and classify highlights."""
     non_empty = [r for r in raw_boxes if str(r.get("text", "")).strip()]
     multi_char = [
         r
@@ -222,12 +243,17 @@ def build_highlight_boxes(
         if len(re.sub(r"\s+", " ", str(r.get("text", ""))).strip()) >= 3
     ]
     vertical = bool(multi_char) and (
-        sum(1 for r in multi_char if float(r["h"]) > float(r["w"]) * 1.5) > len(multi_char) / 2
+        sum(1 for r in multi_char if float(r["h"]) > float(r["w"]) * 1.5)
+        > len(multi_char) / 2
     )
     tol_factor = 0.6 if vertical else 0.5
 
     def _center(r: Mapping[str, Any]) -> float:
-        return (float(r["x"]) + float(r["w"]) * 0.5) if vertical else (float(r["y"]) + float(r["h"]) * 0.5)
+        return (
+            (float(r["x"]) + float(r["w"]) * 0.5)
+            if vertical
+            else (float(r["y"]) + float(r["h"]) * 0.5)
+        )
 
     def _span(r: Mapping[str, Any]) -> float:
         return float(r["w"]) if vertical else float(r["h"])
@@ -275,7 +301,9 @@ def build_highlight_boxes(
         for raw, start, end in spans:
             if any(ps < end and pe > start for ps, pe in pii_spans):
                 continue
-            clean_text = strip_pii_text(str(raw.get("text", ""))).replace("\n", " ").strip()
+            clean_text = (
+                strip_pii_text(str(raw.get("text", ""))).replace("\n", " ").strip()
+            )
             if not clean_text:
                 continue
             boxes.append(
@@ -301,12 +329,18 @@ def merge_chunk_extractions(
     chunks_failed = chunks_total - chunks_succeeded
 
     if chunks_succeeded == 0:
-        return "unreadable", "All receipt chunks failed OCR", ReceiptExtraction(readable=False)
+        return (
+            "unreadable",
+            "All receipt chunks failed OCR",
+            ReceiptExtraction(readable=False),
+        )
 
     merged_items = dedupe_chunk_items([(idx, ext.line_items) for idx, ext in surviving])
 
     def _first(attr: str) -> str | None:
-        return next((getattr(ext, attr) for _, ext in surviving if getattr(ext, attr)), None)
+        return next(
+            (getattr(ext, attr) for _, ext in surviving if getattr(ext, attr)), None
+        )
 
     def _last(attr: str):
         for _, ext in reversed(surviving):
@@ -322,7 +356,9 @@ def merge_chunk_extractions(
     else:
         total = chunk_records[0].extracted_total
 
-    merged_raw_text = "\n\n".join(c.raw_text for c in chunk_records if c.status == "ok" and c.raw_text)
+    merged_raw_text = "\n\n".join(
+        c.raw_text for c in chunk_records if c.status == "ok" and c.raw_text
+    )
     merged = sanitize_extraction(
         ReceiptExtraction(
             raw_text=merged_raw_text,
@@ -341,7 +377,11 @@ def merge_chunk_extractions(
 
     readable, unreadable_reason = assess_extraction_readability(merged, merged.raw_text)
     if not readable:
-        return "unreadable", unreadable_reason, merged.model_copy(update={"readable": False})
+        return (
+            "unreadable",
+            unreadable_reason,
+            merged.model_copy(update={"readable": False}),
+        )
 
     status: ReceiptStatus = "partial" if chunks_failed > 0 else "ok"
     return status, None, merged
@@ -355,7 +395,9 @@ def _resolve_optional_cropped(
     if not cropped_bytes:
         return None, None
     try:
-        cropped_mime, _ = validate_media_bytes(cropped_bytes, cropped_filename, cropped_content_type)
+        cropped_mime, _ = validate_media_bytes(
+            cropped_bytes, cropped_filename, cropped_content_type
+        )
         if cropped_mime == "application/pdf":
             return None, None
         return cropped_bytes, cropped_mime
@@ -398,14 +440,18 @@ class ReceiptPipeline:
                 normalization_error=None,
                 item_updates=(),
             )
-            return self._evaluate_and_apply_integrity(updated or receipt, ocr_reran=ocr_reran)
+            return self._evaluate_and_apply_integrity(
+                updated or receipt, ocr_reran=ocr_reran
+            )
 
         try:
             self.repo.seed_default_variants(self.embedder)
             store_key = (
                 compute_restaurant_scope_key(receipt.merchant, receipt.address)
                 if store_type == "restaurant"
-                else normalize_store_key(receipt.merchant or "unknown", item_type=store_type)
+                else normalize_store_key(
+                    receipt.merchant or "unknown", item_type=store_type
+                )
             )
             restaurant_scope_key = store_key if store_type == "restaurant" else None
             catalog = self.repo.list_catalog_variants()
@@ -450,7 +496,9 @@ class ReceiptPipeline:
                 normalization_error=None,
                 item_updates=updates,
             )
-            return self._evaluate_and_apply_integrity(updated or receipt, ocr_reran=ocr_reran)
+            return self._evaluate_and_apply_integrity(
+                updated or receipt, ocr_reran=ocr_reran
+            )
         except Exception as exc:
             err_msg = str(exc) or exc.__class__.__name__
             failed_updates = [
@@ -480,7 +528,9 @@ class ReceiptPipeline:
                 normalization_error=err_msg,
                 item_updates=failed_updates,
             )
-            return self._evaluate_and_apply_integrity(updated or receipt, ocr_reran=ocr_reran)
+            return self._evaluate_and_apply_integrity(
+                updated or receipt, ocr_reran=ocr_reran
+            )
 
     def _evaluate_and_apply_integrity(
         self, receipt: ReceiptOut, *, ocr_reran: bool = False
@@ -501,7 +551,9 @@ class ReceiptPipeline:
             receipt.total,
         )
         ocr_conf = compute_ocr_confidence(receipt.to_extraction(), receipt.status)
-        missing_img = receipt.missing_image or not self.file_store.exists(receipt.image_path)
+        missing_img = receipt.missing_image or not self.file_store.exists(
+            receipt.image_path
+        )
         effective_dup_status = (
             "resolved_not_duplicate"
             if receipt.duplicate_status == "resolved_not_duplicate"
@@ -593,7 +645,9 @@ class ReceiptPipeline:
             raise
 
         sanitized = sanitize_extraction(run_res.extraction)
-        readable, unreadable_reason = assess_extraction_readability(sanitized, sanitized.raw_text)
+        readable, unreadable_reason = assess_extraction_readability(
+            sanitized, sanitized.raw_text
+        )
         if not readable:
             return _ProcessedImage(
                 status="unreadable",
@@ -658,7 +712,15 @@ class ReceiptPipeline:
             if not chunks:
                 raise ValueError("Empty chunk list")
         except Exception:
-            chunks = [ImageChunk(index=0, y_start=0, y_end=0, image_bytes=work_bytes, mime_type=work_mime)]
+            chunks = [
+                ImageChunk(
+                    index=0,
+                    y_start=0,
+                    y_end=0,
+                    image_bytes=work_bytes,
+                    mime_type=work_mime,
+                )
+            ]
 
         chunk_records: list[ChunkRecord] = []
         surviving: list[tuple[int, ReceiptExtraction]] = []
@@ -715,7 +777,9 @@ class ReceiptPipeline:
         if not surviving and raise_on_transient_crash and last_exc is not None:
             raise last_exc
 
-        status, unreadable_reason, merged = merge_chunk_extractions(chunk_records, surviving)
+        status, unreadable_reason, merged = merge_chunk_extractions(
+            chunk_records, surviving
+        )
 
         return _ProcessedImage(
             status=status,
@@ -828,14 +892,19 @@ class ReceiptPipeline:
                 ocr_total=processed.extraction.total,
             )
         except sqlite3.IntegrityError as exc:
-            if (existing := self.repo.find_by_sha256(sha256)) and existing.id != receipt_id:
+            if (
+                existing := self.repo.find_by_sha256(sha256)
+            ) and existing.id != receipt_id:
                 raise DuplicateReceiptError(existing) from exc
             raise
         if updated is None:
             raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
 
         self.repo.flag_missing_image(receipt_id, False)
-        if prev.image_path != image_path and self.repo.find_by_sha256(prev.image_sha256) is None:
+        if (
+            prev.image_path != image_path
+            and self.repo.find_by_sha256(prev.image_sha256) is None
+        ):
             self.file_store.delete(prev.image_path)
         refreshed = self.repo.get(receipt_id) or updated
         return self._normalize_saved_receipt(refreshed, ocr_reran=True)
@@ -865,7 +934,9 @@ class ReceiptPipeline:
             data = self.file_store.read_bytes(receipt.image_path)
         except FileNotFoundError as exc:
             self.repo.flag_missing_image(receipt_id, True)
-            raise ReceiptNotFoundError(f"Media file missing for receipt {receipt_id}") from exc
+            raise ReceiptNotFoundError(
+                f"Media file missing for receipt {receipt_id}"
+            ) from exc
         return receipt, data
 
     def get_preview(self, receipt_id: int) -> tuple[bytes, str]:
@@ -885,7 +956,9 @@ class ReceiptPipeline:
         processed = self._process_image(image_bytes, existing.mime_type, provider)
         target = resolve_enrichment_result(existing, processed)
         manual_fields, manual_items = self.repo.get_manual_overrides(receipt_id)
-        sticky_extraction = apply_sticky_edits(target.extraction, manual_fields, manual_items)
+        sticky_extraction = apply_sticky_edits(
+            target.extraction, manual_fields, manual_items
+        )
         updated = self.repo.update_receipt_enrichment(
             receipt_id,
             status=target.status,
@@ -960,7 +1033,9 @@ class ReceiptPipeline:
         receipt, image_bytes = self.read_media(receipt_id)
         local_provider = self.registry.providers.get("ocria-nano")
         if receipt.mime_type == "application/pdf":
-            if local_provider is not None and hasattr(local_provider, "extract_highlights"):
+            if local_provider is not None and hasattr(
+                local_provider, "extract_highlights"
+            ):
                 try:
                     img_w, img_h, raw_boxes = local_provider.extract_highlights(
                         image_bytes, mime_type="application/pdf"
@@ -971,7 +1046,9 @@ class ReceiptPipeline:
                 img_w, img_h, raw_boxes = 0, 0, []
         else:
             work_bytes, _ = _prepare_working_image(image_bytes, receipt.mime_type)
-            if local_provider is not None and hasattr(local_provider, "extract_highlights"):
+            if local_provider is not None and hasattr(
+                local_provider, "extract_highlights"
+            ):
                 img_w, img_h, raw_boxes = local_provider.extract_highlights(work_bytes)
             else:
                 with Image.open(io.BytesIO(work_bytes)) as img:

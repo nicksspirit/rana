@@ -33,7 +33,9 @@ class ReceiptProvider(Protocol):
 
     def status(self) -> tuple[bool, str]: ...
 
-    def extract(self, image_bytes: bytes, mime_type: str, *, timeout_s: float = 30.0) -> ReceiptExtraction: ...
+    def extract(
+        self, image_bytes: bytes, mime_type: str, *, timeout_s: float = 30.0
+    ) -> ReceiptExtraction: ...
 
 
 @dataclass(frozen=True)
@@ -85,8 +87,9 @@ def plan_provider_route(
 
 _VISION_PROMPT = (
     "Extract this receipt image into the ReceiptExtraction JSON schema. "
-    "Keep line item names verbatim (shorthand is fine), parse numeric amounts as floats, "
-    "never invent missing items or totals, and do not include phone numbers or loyalty numbers."
+    "Keep line item names verbatim (shorthand is fine), parse numeric amounts, "
+    "never invent missing items or totals, and do not include phone numbers or "
+    "loyalty numbers."
 )
 
 
@@ -133,7 +136,9 @@ class OcriaNanoProvider:
             if self._parser is None:
                 from liteparse import LiteParse
 
-                self._parser = LiteParse(ocr_backend="ocria-nano", output_format="text", quiet=True)
+                self._parser = LiteParse(
+                    ocr_backend="ocria-nano", output_format="text", quiet=True
+                )
             return self._parser
 
     def _get_highlight_parser(self) -> Any:
@@ -176,7 +181,9 @@ class OcriaNanoProvider:
     def status(self) -> tuple[bool, str]:
         return True, "local CPU, offline"
 
-    def extract(self, image_bytes: bytes, mime_type: str, *, timeout_s: float = 30.0) -> ReceiptExtraction:
+    def extract(
+        self, image_bytes: bytes, mime_type: str, *, timeout_s: float = 30.0
+    ) -> ReceiptExtraction:
         parser = self._get_parser()
         with self._lock:
             result = parser.parse(image_bytes)
@@ -237,15 +244,20 @@ def build_receipt_agent(
     *,
     use_prompted_output: bool = False,
 ) -> Agent[None, ReceiptExtraction]:
-    output_type: Any = PromptedOutput(ReceiptExtraction) if use_prompted_output else ReceiptExtraction
+    output_type: Any = (
+        PromptedOutput(ReceiptExtraction) if use_prompted_output else ReceiptExtraction
+    )
     agent: Agent[None, ReceiptExtraction] = Agent(
         model,
         output_type=output_type,
         retries={"output": 2},
         instructions=(
-            "You are a receipt extraction assistant. Extract merchant, address, receipt_date, "
-            "subtotal, tax, fees, total, card_last4, line_items, and raw_text accurately. "
-            "Never invent items or totals. Omit phone numbers and loyalty/rewards numbers."
+            "You are a receipt extraction assistant. Extract merchant, address, "
+            "receipt_date, "
+            "subtotal, tax, fees, total, card_last4, line_items, and raw_text "
+            "accurately. "
+            "Never invent items or totals. Omit phone numbers and loyalty/rewards "
+            "numbers."
         ),
     )
 
@@ -283,7 +295,9 @@ class PydanticAIVisionProvider:
             return False, f"set {' or '.join(self.api_key_envs)} to enable"
         return True, f"Pydantic AI ({self.model_spec})"
 
-    def extract(self, image_bytes: bytes, mime_type: str, *, timeout_s: float = 30.0) -> ReceiptExtraction:
+    def extract(
+        self, image_bytes: bytes, mime_type: str, *, timeout_s: float = 30.0
+    ) -> ReceiptExtraction:
         ok, detail = self.status()
         if not ok or not self.model_spec:
             raise ProviderError(f"Provider {self.name} is not configured: {detail}")
@@ -314,7 +328,9 @@ class OllamaCloudProvider:
             return True, f"Ollama Cloud ({self.model})"
         return False, "set OLLAMA_API_KEY to enable"
 
-    def extract(self, image_bytes: bytes, mime_type: str, *, timeout_s: float = 30.0) -> ReceiptExtraction:
+    def extract(
+        self, image_bytes: bytes, mime_type: str, *, timeout_s: float = 30.0
+    ) -> ReceiptExtraction:
         api_key = os.getenv("OLLAMA_API_KEY")
         if not api_key:
             raise ProviderError("OLLAMA_API_KEY is not set.")
@@ -329,7 +345,9 @@ class OllamaCloudProvider:
         try:
             response = client.chat(
                 model=self.model,
-                messages=[{"role": "user", "content": _VISION_PROMPT, "images": [image_bytes]}],
+                messages=[
+                    {"role": "user", "content": _VISION_PROMPT, "images": [image_bytes]}
+                ],
                 format=ReceiptExtraction.model_json_schema(),
                 options={"temperature": 0},
             )
@@ -354,7 +372,9 @@ class MistralOcrProvider:
             return True, f"Mistral OCR ({self.model})"
         return False, "set MISTRAL_API_KEY to enable"
 
-    def extract(self, image_bytes: bytes, mime_type: str, *, timeout_s: float = 30.0) -> ReceiptExtraction:
+    def extract(
+        self, image_bytes: bytes, mime_type: str, *, timeout_s: float = 30.0
+    ) -> ReceiptExtraction:
         api_key = os.getenv("MISTRAL_API_KEY")
         if not api_key:
             raise ProviderError("MISTRAL_API_KEY is not set.")
@@ -381,7 +401,9 @@ class MistralOcrProvider:
                 },
                 timeout_ms=max(1000, int(timeout_s * 1000)),
             )
-        raw_text = "\n\n".join(getattr(p, "markdown", "") or "" for p in (response.pages or []))
+        raw_text = "\n\n".join(
+            getattr(p, "markdown", "") or "" for p in (response.pages or [])
+        )
         if not response.document_annotation:
             raise ProviderError("Mistral OCR returned empty document_annotation.")
         raw_data = _parse_json_reply(response.document_annotation)
@@ -422,7 +444,9 @@ class ProviderRegistry:
                 settings.claude_model,
                 api_key_envs=("ANTHROPIC_API_KEY",),
             ),
-            "pydantic-ai": PydanticAIVisionProvider("pydantic-ai", settings.pydantic_ai_model),
+            "pydantic-ai": PydanticAIVisionProvider(
+                "pydantic-ai", settings.pydantic_ai_model
+            ),
         }
         return cls(
             providers,
@@ -457,12 +481,16 @@ class ProviderRegistry:
             return provider.extract(image_bytes, mime_type, timeout_s=timeout_s)
 
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        future = executor.submit(provider.extract, image_bytes, mime_type, timeout_s=timeout_s)
+        future = executor.submit(
+            provider.extract, image_bytes, mime_type, timeout_s=timeout_s
+        )
         try:
             return future.result(timeout=timeout_s)
         except concurrent.futures.TimeoutError as exc:
             future.cancel()
-            raise ProviderTimeoutError(f"{provider.name} timed out after {timeout_s:.1f}s") from exc
+            raise ProviderTimeoutError(
+                f"{provider.name} timed out after {timeout_s:.1f}s"
+            ) from exc
         finally:
             # Never block capture waiting on a hung cloud call.
             executor.shutdown(wait=False, cancel_futures=True)

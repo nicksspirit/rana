@@ -16,7 +16,9 @@ from rana.normalize import (
 )
 
 
-def _build_seed_catalog(embedder: LocalNgramEmbeddingProvider) -> tuple[list[CatalogVariant], dict[tuple[str, str], int]]:
+def _build_seed_catalog(
+    embedder: LocalNgramEmbeddingProvider,
+) -> tuple[list[CatalogVariant], dict[tuple[str, str], int]]:
     vecs = embedder.embed([s.canonical_name for s in SEED_VARIANTS])
     catalog: list[CatalogVariant] = []
     aliases: dict[tuple[str, str], int] = {}
@@ -206,7 +208,9 @@ def test_black_without_berry_stays_unknown() -> None:
             store_aliases=aliases,
             embedder=embedder,
         )
-        assert res.normalization_status == "unknown", f"Expected unknown for {raw}, got {res}"
+        assert res.normalization_status == "unknown", (
+            f"Expected unknown for {raw}, got {res}"
+        )
         assert res.canonical_name is None
 
 
@@ -230,7 +234,9 @@ def test_size_presence_parity_and_extended_units() -> None:
             store_aliases={},
             embedder=embedder,
         )
-        assert res.canonical_name != "1-gallon organic milk", f"{raw} collapsed onto 1-gallon organic milk"
+        assert res.canonical_name != "1-gallon organic milk", (
+            f"{raw} collapsed onto 1-gallon organic milk"
+        )
 
 
 def test_restaurant_menu_word_boundary_and_size_distinction() -> None:
@@ -282,6 +288,6 @@ def test_store_type_classification_word_boundaries_and_normalize_store_key() -> 
 
     assert normalize_store_key("Safeway #1234", item_type="grocery") == "safeway"
     assert normalize_store_key("*", item_type="grocery") == "*"
-    assert normalize_store_key("Little Big Burger | 122 NW 10th Ave", item_type="restaurant") == (
-        "little big burger|122 nw 10th ave"
-    )
+    assert normalize_store_key(
+        "Little Big Burger | 122 NW 10th Ave", item_type="restaurant"
+    ) == ("little big burger|122 nw 10th ave")

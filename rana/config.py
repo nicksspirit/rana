@@ -64,7 +64,9 @@ def _bool(env: Env, name: str, default: bool) -> bool:
 
 def parse_settings() -> Settings:
     env = Env()
-    pydantic_ai_model = _opt_str(env, "RANA_PYDANTIC_AI_MODEL", _DEFAULTS.pydantic_ai_model)
+    pydantic_ai_model = _opt_str(
+        env, "RANA_PYDANTIC_AI_MODEL", _DEFAULTS.pydantic_ai_model
+    )
     raw_batch_root = _opt_str(env, "RANA_BATCH_ROOT_DIR")
     raw_backend = _str(env, "RANA_STORAGE_BACKEND", _DEFAULTS.storage_backend).lower()
     if raw_backend not in {"local", "s3"}:
@@ -72,18 +74,30 @@ def parse_settings() -> Settings:
     return Settings(
         db_path=Path(_str(env, "RANA_DB_PATH", str(_DEFAULTS.db_path))),
         image_dir=Path(_str(env, "RANA_IMAGE_DIR", str(_DEFAULTS.image_dir))),
-        batch_root_dir=Path(raw_batch_root) if raw_batch_root is not None else _DEFAULTS.batch_root_dir,
+        batch_root_dir=Path(raw_batch_root)
+        if raw_batch_root is not None
+        else _DEFAULTS.batch_root_dir,
         storage_backend=raw_backend,
         s3_bucket=_opt_str(env, "RANA_S3_BUCKET", _DEFAULTS.s3_bucket),
         s3_prefix=_str(env, "RANA_S3_PREFIX", _DEFAULTS.s3_prefix),
         s3_endpoint_url=_opt_str(env, "RANA_S3_ENDPOINT_URL", _DEFAULTS.s3_endpoint_url),
         s3_region=_opt_str(env, "RANA_S3_REGION", _DEFAULTS.s3_region),
         provider=_str(env, "RANA_PROVIDER", _DEFAULTS.provider),
-        enrichment_enabled=_bool(env, "RANA_ENRICHMENT_ENABLED", _DEFAULTS.enrichment_enabled),
-        provider_timeout_s=_float(env, "RANA_PROVIDER_TIMEOUT_S", _DEFAULTS.provider_timeout_s),
-        long_receipt_height_px=_int(env, "RANA_LONG_RECEIPT_PX", _DEFAULTS.long_receipt_height_px),
-        long_receipt_aspect_ratio=_float(env, "RANA_LONG_RECEIPT_RATIO", _DEFAULTS.long_receipt_aspect_ratio),
-        chunk_target_height_px=_int(env, "RANA_CHUNK_TARGET_HEIGHT_PX", _DEFAULTS.chunk_target_height_px),
+        enrichment_enabled=_bool(
+            env, "RANA_ENRICHMENT_ENABLED", _DEFAULTS.enrichment_enabled
+        ),
+        provider_timeout_s=_float(
+            env, "RANA_PROVIDER_TIMEOUT_S", _DEFAULTS.provider_timeout_s
+        ),
+        long_receipt_height_px=_int(
+            env, "RANA_LONG_RECEIPT_PX", _DEFAULTS.long_receipt_height_px
+        ),
+        long_receipt_aspect_ratio=_float(
+            env, "RANA_LONG_RECEIPT_RATIO", _DEFAULTS.long_receipt_aspect_ratio
+        ),
+        chunk_target_height_px=_int(
+            env, "RANA_CHUNK_TARGET_HEIGHT_PX", _DEFAULTS.chunk_target_height_px
+        ),
         chunk_overlap_px=_int(env, "RANA_CHUNK_OVERLAP_PX", _DEFAULTS.chunk_overlap_px),
         ollama_cloud_model=_str(env, "OLLAMA_CLOUD_MODEL", _DEFAULTS.ollama_cloud_model),
         mistral_ocr_model=_str(env, "MISTRAL_OCR_MODEL", _DEFAULTS.mistral_ocr_model),

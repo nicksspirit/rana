@@ -51,13 +51,17 @@ def test_folder_batch_intake_shared_queue_duplicates_and_skips(
 
     def _handler(data: bytes, mime: str, _timeout: float) -> ReceiptExtraction:
         if mime == "application/pdf":
-            return ReceiptExtraction(raw_text="random non receipt text here", readable=True)
+            return ReceiptExtraction(
+                raw_text="random non receipt text here", readable=True
+            )
         return default_extraction(merchant="BATCH GROCER", total=14.25)
 
     (folder / "stray_non_receipt.pdf").write_bytes(b"%PDF-1.4\n%stray")
 
     client, _, _ = app_factory(providers={"ocria-nano": StubProvider(handler=_handler)})
-    pre = client.post("/api/receipts", files={"file": ("existing.png", existing_img, "image/png")})
+    pre = client.post(
+        "/api/receipts", files={"file": ("existing.png", existing_img, "image/png")}
+    )
     assert pre.status_code == 201
     existing_id = pre.json()["id"]
 
@@ -94,7 +98,9 @@ def test_folder_batch_intake_shared_queue_duplicates_and_skips(
 
 def test_invalid_batch_folder_returns_400(app_factory, tmp_path: Path) -> None:
     client, _, _ = app_factory()
-    res = client.post("/api/batches", json={"folder_path": str(tmp_path / "does_not_exist")})
+    res = client.post(
+        "/api/batches", json={"folder_path": str(tmp_path / "does_not_exist")}
+    )
     assert res.status_code == 400
 
 
@@ -144,7 +150,8 @@ def test_batch_failure_isolation_single_crash_retry_vs_no_bad_photo_retry(
     assert by_name["02_flaky.png"]["status"] == "completed"
     assert by_name["02_flaky.png"]["attempts"] == 2
 
-    # Persistent crash: retried once then marked failed (attempts == 2) without halting 04_good
+    # Persistent crash: retried once then marked failed (attempts == 2) without halting
+    # 04_good
     assert by_name["03_crash.png"]["status"] == "failed"
     assert by_name["03_crash.png"]["attempts"] == 2
     assert "persistent provider outage" in (by_name["03_crash.png"]["reason"] or "")
@@ -155,7 +162,8 @@ def test_batch_failure_isolation_single_crash_retry_vs_no_bad_photo_retry(
 
 
 def test_mid_batch_crash_resume_is_idempotent(tmp_path: Path) -> None:
-    # Arrange: create a batch with 3 files, simulate 1 completed + 1 interrupted 'processing' + 1 'pending'
+    # Arrange: create a batch with 3 files, simulate 1 completed + 1 interrupted
+    # 'processing' + 1 'pending'
     folder = tmp_path / "resume_inbox"
     folder.mkdir()
     img1 = make_readable_image(fmt="PNG", seed=21)
@@ -222,7 +230,9 @@ def test_mid_batch_crash_resume_is_idempotent(tmp_path: Path) -> None:
         assert len(stub.calls) == 2
 
 
-def test_batch_folder_root_confinement_and_symlink_skip(app_factory, tmp_path: Path) -> None:
+def test_batch_folder_root_confinement_and_symlink_skip(
+    app_factory, tmp_path: Path
+) -> None:
     allowed_root = tmp_path / "allowed"
     allowed_root.mkdir()
     inside = allowed_root / "inbox"
@@ -251,7 +261,9 @@ def test_batch_folder_root_confinement_and_symlink_skip(app_factory, tmp_path: P
 def test_real_two_file_pdf_and_jpg_batch_smoke(
     app_factory, real_ocria_provider, tmp_path: Path
 ) -> None:
-    zip_path = Path(__file__).resolve().parent.parent / "data" / "more_sample_reciepts.zip"
+    zip_path = (
+        Path(__file__).resolve().parent.parent / "data" / "more_sample_reciepts.zip"
+    )
     if not zip_path.is_file():
         pytest.skip("more_sample_reciepts.zip not available")
 
@@ -261,7 +273,9 @@ def test_real_two_file_pdf_and_jpg_batch_smoke(
         clean_names = [
             n
             for n in sorted(zf.namelist())
-            if "__MACOSX" not in n and not Path(n).name.startswith("._") and not n.endswith("/")
+            if "__MACOSX" not in n
+            and not Path(n).name.startswith("._")
+            and not n.endswith("/")
         ]
         pdfs = [n for n in clean_names if n.lower().endswith(".pdf")][:1]
         jpgs = [n for n in clean_names if n.lower().endswith(".jpg")][:1]

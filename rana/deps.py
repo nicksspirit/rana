@@ -42,5 +42,9 @@ def get_repo(request: Request) -> ReceiptRepository:
     return get_container(request).repo
 
 
+def get_file_store(request: Request) -> FileStore:
+    return get_container(request).file_store
+
+
 def get_batch_runner(request: Request) -> BatchRunner:
     return get_container(request).batch_runner

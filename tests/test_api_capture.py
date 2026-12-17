@@ -58,7 +58,10 @@ def test_upload_stores_exact_bytes_on_disk_and_no_blobs_in_sqlite(
         tables = [
             r[0]
             for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                (
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT "
+                    "LIKE 'sqlite_%'"
+                )
             ).fetchall()
         ]
         assert set(tables) >= {"receipts", "line_items", "receipt_chunks"}
@@ -66,7 +69,9 @@ def test_upload_stores_exact_bytes_on_disk_and_no_blobs_in_sqlite(
             cols = conn.execute(f"PRAGMA table_info({table})").fetchall()
             for col in cols:
                 assert "BLOB" not in (col[2] or "").upper()
-        row = conn.execute("SELECT * FROM receipts WHERE id = ?", (body["id"],)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM receipts WHERE id = ?", (body["id"],)
+        ).fetchone()
         assert row is not None
 
     assert raw_bytes not in settings.db_path.read_bytes()
@@ -78,8 +83,12 @@ def test_duplicate_upload_returns_200_and_same_receipt_id(app_factory) -> None:
     raw_bytes = make_readable_image(fmt="PNG", seed=2)
 
     # Act
-    first = client.post("/api/receipts", files={"file": ("r.png", raw_bytes, "image/png")})
-    second = client.post("/api/receipts", files={"file": ("r.png", raw_bytes, "image/png")})
+    first = client.post(
+        "/api/receipts", files={"file": ("r.png", raw_bytes, "image/png")}
+    )
+    second = client.post(
+        "/api/receipts", files={"file": ("r.png", raw_bytes, "image/png")}
+    )
 
     # Assert
     assert first.status_code == 201
@@ -134,7 +143,9 @@ def test_real_ocria_nano_safeway_receipt_and_phone_stripping(
         assert phone not in db_dump
 
 
-def test_pii_loyalty_and_phone_numbers_stripped_from_all_fields_and_db(app_factory) -> None:
+def test_pii_loyalty_and_phone_numbers_stripped_from_all_fields_and_db(
+    app_factory,
+) -> None:
     # Arrange
     pii_extraction = ReceiptExtraction(
         raw_text=(
@@ -151,16 +162,28 @@ def test_pii_loyalty_and_phone_numbers_stripped_from_all_fields_and_db(app_facto
         address="123 Main St, Portland, OR 97201 1-800-555-0123",
         total=3.50,
         line_items=[
-            LineItem(name="APPLES 503-555-0199", price=3.50, raw_line="APPLES 503-555-0199 3.50"),
-            LineItem(name="LOYALTY # 9988776655", price=0.0, raw_line="LOYALTY # 9988776655 0.00"),
+            LineItem(
+                name="APPLES 503-555-0199",
+                price=3.50,
+                raw_line="APPLES 503-555-0199 3.50",
+            ),
+            LineItem(
+                name="LOYALTY # 9988776655",
+                price=0.0,
+                raw_line="LOYALTY # 9988776655 0.00",
+            ),
         ],
         readable=True,
     )
-    client, settings, _ = app_factory(providers={"ocria-nano": StubProvider(result=pii_extraction)})
+    client, settings, _ = app_factory(
+        providers={"ocria-nano": StubProvider(result=pii_extraction)}
+    )
     raw_bytes = make_readable_image(fmt="PNG", seed=3)
 
     # Act
-    res = client.post("/api/receipts", files={"file": ("pii.png", raw_bytes, "image/png")})
+    res = client.post(
+        "/api/receipts", files={"file": ("pii.png", raw_bytes, "image/png")}
+    )
 
     # Assert
     assert res.status_code == 201
@@ -180,7 +203,9 @@ def test_pii_loyalty_and_phone_numbers_stripped_from_all_fields_and_db(app_facto
         receipt_row = dict(
             zip(
                 [d[0] for d in conn.execute("SELECT * FROM receipts").description],
-                conn.execute("SELECT * FROM receipts WHERE id = ?", (body["id"],)).fetchone(),
+                conn.execute(
+                    "SELECT * FROM receipts WHERE id = ?", (body["id"],)
+                ).fetchone(),
             )
         )
         item_rows = conn.execute(
@@ -219,11 +244,15 @@ def test_fees_tax_subtotal_total_and_card_last4_persisted(app_factory) -> None:
         "VISA **** 4321\n"
     )
     extraction = parse_receipt_text(receipt_text)
-    client, settings, _ = app_factory(providers={"ocria-nano": StubProvider(result=extraction)})
+    client, settings, _ = app_factory(
+        providers={"ocria-nano": StubProvider(result=extraction)}
+    )
     raw_bytes = make_readable_image(fmt="PNG", seed=4)
 
     # Act
-    res = client.post("/api/receipts", files={"file": ("fees.png", raw_bytes, "image/png")})
+    res = client.post(
+        "/api/receipts", files={"file": ("fees.png", raw_bytes, "image/png")}
+    )
 
     # Assert
     assert res.status_code == 201
@@ -303,8 +332,11 @@ def test_pwa_endpoints_return_200_and_valid_manifest(app_factory) -> None:
 def test_exif_rotated_photo_is_transposed_for_ocr_while_preserving_original_bytes(
     app_factory,
 ) -> None:
-    # Arrange: 600x300 landscape image with EXIF Orientation=6 (90° CW -> 300x600 upright).
-    raw_img = Image.open(io.BytesIO(make_readable_image(fmt="JPEG", width=600, height=300, seed=42)))
+    # Arrange: 600x300 landscape image with EXIF Orientation=6 (90° CW -> 300x600
+    # upright).
+    raw_img = Image.open(
+        io.BytesIO(make_readable_image(fmt="JPEG", width=600, height=300, seed=42))
+    )
     exif = Image.Exif()
     exif[274] = 6
     buf = io.BytesIO()
@@ -313,7 +345,9 @@ def test_exif_rotated_photo_is_transposed_for_ocr_while_preserving_original_byte
 
     seen_sizes: list[tuple[int, int]] = []
 
-    def handler(image_bytes: bytes, mime_type: str, timeout_s: float) -> ReceiptExtraction:
+    def handler(
+        image_bytes: bytes, mime_type: str, timeout_s: float
+    ) -> ReceiptExtraction:
         with Image.open(io.BytesIO(image_bytes)) as seen:
             seen_sizes.append(seen.size)
         return ReceiptExtraction(
@@ -324,10 +358,14 @@ def test_exif_rotated_photo_is_transposed_for_ocr_while_preserving_original_byte
             readable=True,
         )
 
-    client, settings, _ = app_factory(providers={"ocria-nano": StubProvider(handler=handler)})
+    client, settings, _ = app_factory(
+        providers={"ocria-nano": StubProvider(handler=handler)}
+    )
 
     # Act
-    res = client.post("/api/receipts", files={"file": ("rotated.jpg", raw_bytes, "image/jpeg")})
+    res = client.post(
+        "/api/receipts", files={"file": ("rotated.jpg", raw_bytes, "image/jpeg")}
+    )
 
     # Assert
     assert res.status_code == 201
@@ -445,11 +483,15 @@ def test_optional_cropped_file_on_upload_and_retake_preserves_original_bytes(
     orig_bytes = make_readable_image(fmt="PNG", width=500, height=700, seed=101)
     cropped_bytes = make_readable_image(fmt="JPEG", width=320, height=480, seed=102)
     retake_orig_bytes = make_readable_image(fmt="PNG", width=520, height=720, seed=103)
-    retake_cropped_bytes = make_readable_image(fmt="JPEG", width=300, height=460, seed=104)
+    retake_cropped_bytes = make_readable_image(
+        fmt="JPEG", width=300, height=460, seed=104
+    )
 
     seen_sizes: list[tuple[int, int]] = []
 
-    def handler(image_bytes: bytes, mime_type: str, timeout_s: float) -> ReceiptExtraction:
+    def handler(
+        image_bytes: bytes, mime_type: str, timeout_s: float
+    ) -> ReceiptExtraction:
         with Image.open(io.BytesIO(image_bytes)) as seen:
             seen_sizes.append(seen.size)
         return ReceiptExtraction(
@@ -460,7 +502,9 @@ def test_optional_cropped_file_on_upload_and_retake_preserves_original_bytes(
             readable=True,
         )
 
-    client, settings, _ = app_factory(providers={"ocria-nano": StubProvider(handler=handler)})
+    client, settings, _ = app_factory(
+        providers={"ocria-nano": StubProvider(handler=handler)}
+    )
 
     # Act: upload with valid cropped_file
     up_res = client.post(
@@ -475,7 +519,9 @@ def test_optional_cropped_file_on_upload_and_retake_preserves_original_bytes(
     assert up_res.status_code == 201
     up_body = up_res.json()
     assert up_body["image_sha256"] == hashlib.sha256(orig_bytes).hexdigest()
-    assert (settings.image_dir / Path(up_body["image_path"]).name).read_bytes() == orig_bytes
+    assert (
+        settings.image_dir / Path(up_body["image_path"]).name
+    ).read_bytes() == orig_bytes
     assert seen_sizes == [(320, 480)]
 
     # Act: retake with valid cropped_file
@@ -491,7 +537,9 @@ def test_optional_cropped_file_on_upload_and_retake_preserves_original_bytes(
     assert rt_res.status_code == 200
     rt_body = rt_res.json()
     assert rt_body["image_sha256"] == hashlib.sha256(retake_orig_bytes).hexdigest()
-    assert (settings.image_dir / Path(rt_body["image_path"]).name).read_bytes() == retake_orig_bytes
+    assert (
+        settings.image_dir / Path(rt_body["image_path"]).name
+    ).read_bytes() == retake_orig_bytes
     assert seen_sizes == [(320, 480), (300, 460)]
 
     # Act: upload with invalid cropped_file falls back gracefully to original file
@@ -511,7 +559,9 @@ def test_reprocess_endpoint_reprocesses_existing_ok_receipt(app_factory) -> None
     # Arrange
     calls = 0
 
-    def handler(image_bytes: bytes, mime_type: str, timeout_s: float) -> ReceiptExtraction:
+    def handler(
+        image_bytes: bytes, mime_type: str, timeout_s: float
+    ) -> ReceiptExtraction:
         nonlocal calls
         calls += 1
         total = 10.00 if calls == 1 else 12.34
@@ -525,7 +575,9 @@ def test_reprocess_endpoint_reprocesses_existing_ok_receipt(app_factory) -> None
 
     client, _, _ = app_factory(providers={"ocria-nano": StubProvider(handler=handler)})
     raw_bytes = make_readable_image(fmt="PNG", seed=201)
-    created = client.post("/api/receipts", files={"file": ("r.png", raw_bytes, "image/png")})
+    created = client.post(
+        "/api/receipts", files={"file": ("r.png", raw_bytes, "image/png")}
+    )
     assert created.status_code == 201
     rid = created.json()["id"]
     assert created.json()["status"] == "ok"
@@ -554,20 +606,79 @@ def test_highlights_endpoint_stub_classifies_fields_and_strips_pii(app_factory) 
             400,
             600,
             [
-                {"x": 0.1, "y": 0.05, "w": 0.5, "h": 0.06, "text": "TEST MARKET", "confidence": 0.99},
-                {"x": 0.1, "y": 0.12, "w": 0.6, "h": 0.04, "text": "Main:(503) 555-1234", "confidence": 0.95},
-                {"x": 0.1, "y": 0.18, "w": 0.6, "h": 0.04, "text": "LOYALTY # 99887766", "confidence": 0.94},
-                {"x": 0.1, "y": 0.24, "w": 0.6, "h": 0.04, "text": "123 Main St, Portland, OR 97201", "confidence": 0.97},
-                {"x": 0.1, "y": 0.30, "w": 0.4, "h": 0.04, "text": "01/15/25", "confidence": 0.96},
-                {"x": 0.1, "y": 0.40, "w": 0.5, "h": 0.04, "text": "MILK 4.50", "confidence": 0.98},
-                {"x": 0.1, "y": 0.50, "w": 0.5, "h": 0.04, "text": "TAX 0.00", "confidence": 0.98},
-                {"x": 0.1, "y": 0.60, "w": 0.5, "h": 0.05, "text": "TOTAL 12.50", "confidence": 0.99},
+                {
+                    "x": 0.1,
+                    "y": 0.05,
+                    "w": 0.5,
+                    "h": 0.06,
+                    "text": "TEST MARKET",
+                    "confidence": 0.99,
+                },
+                {
+                    "x": 0.1,
+                    "y": 0.12,
+                    "w": 0.6,
+                    "h": 0.04,
+                    "text": "Main:(503) 555-1234",
+                    "confidence": 0.95,
+                },
+                {
+                    "x": 0.1,
+                    "y": 0.18,
+                    "w": 0.6,
+                    "h": 0.04,
+                    "text": "LOYALTY # 99887766",
+                    "confidence": 0.94,
+                },
+                {
+                    "x": 0.1,
+                    "y": 0.24,
+                    "w": 0.6,
+                    "h": 0.04,
+                    "text": "123 Main St, Portland, OR 97201",
+                    "confidence": 0.97,
+                },
+                {
+                    "x": 0.1,
+                    "y": 0.30,
+                    "w": 0.4,
+                    "h": 0.04,
+                    "text": "01/15/25",
+                    "confidence": 0.96,
+                },
+                {
+                    "x": 0.1,
+                    "y": 0.40,
+                    "w": 0.5,
+                    "h": 0.04,
+                    "text": "MILK 4.50",
+                    "confidence": 0.98,
+                },
+                {
+                    "x": 0.1,
+                    "y": 0.50,
+                    "w": 0.5,
+                    "h": 0.04,
+                    "text": "TAX 0.00",
+                    "confidence": 0.98,
+                },
+                {
+                    "x": 0.1,
+                    "y": 0.60,
+                    "w": 0.5,
+                    "h": 0.05,
+                    "text": "TOTAL 12.50",
+                    "confidence": 0.99,
+                },
             ],
         )
 
     stub = StubProvider(
         result=ReceiptExtraction(
-            raw_text="TEST MARKET\n123 Main St, Portland, OR 97201\n01/15/25\nMILK 4.50\nTAX 0.00\nTOTAL 12.50",
+            raw_text=(
+                "TEST MARKET\n123 Main St, Portland, OR 97201\n01/15/25\nMILK "
+                "4.50\nTAX 0.00\nTOTAL 12.50"
+            ),
             merchant="TEST MARKET",
             address="123 Main St, Portland, OR 97201",
             receipt_date="01/15/25",
@@ -580,7 +691,9 @@ def test_highlights_endpoint_stub_classifies_fields_and_strips_pii(app_factory) 
     )
     client, _, _ = app_factory(providers={"ocria-nano": stub})
     raw_bytes = make_readable_image(fmt="PNG", seed=301)
-    created = client.post("/api/receipts", files={"file": ("r.png", raw_bytes, "image/png")})
+    created = client.post(
+        "/api/receipts", files={"file": ("r.png", raw_bytes, "image/png")}
+    )
     rid = created.json()["id"]
 
     # Act
@@ -686,7 +799,9 @@ def test_real_pdf_receipt_intake_preview_and_highlights(
     app_factory, real_ocria_provider
 ) -> None:
     # Arrange
-    zip_path = Path(__file__).resolve().parent.parent / "data" / "more_sample_reciepts.zip"
+    zip_path = (
+        Path(__file__).resolve().parent.parent / "data" / "more_sample_reciepts.zip"
+    )
     if not zip_path.is_file():
         pytest.skip("more_sample_reciepts.zip not available")
 
@@ -694,7 +809,9 @@ def test_real_pdf_receipt_intake_preview_and_highlights(
         pdf_names = sorted(
             n
             for n in zf.namelist()
-            if n.lower().endswith(".pdf") and "__MACOSX" not in n and not Path(n).name.startswith("._")
+            if n.lower().endswith(".pdf")
+            and "__MACOSX" not in n
+            and not Path(n).name.startswith("._")
         )
         assert pdf_names
         pdf_bytes = zf.read(pdf_names[0])

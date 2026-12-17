@@ -96,7 +96,13 @@ const els =
         navBacklogTab: document.getElementById("nav-backlog-tab"),
         navBacklogCount: document.getElementById("nav-backlog-count"),
         navDashboardTab: document.getElementById("nav-dashboard-tab"),
+        navBackupTab: document.getElementById("nav-backup-tab"),
         dashboardSection: document.getElementById("dashboard-section"),
+        backupSection: document.getElementById("backup-section"),
+        backupStatusBanner: document.getElementById("backup-status-banner"),
+        backupDownloadBtn: document.getElementById("backup-download-btn"),
+        backupRestoreForm: document.getElementById("backup-restore-form"),
+        backupFileInput: document.getElementById("backup-file-input"),
         dashboardFilterForm: document.getElementById("dashboard-filter-form"),
         dashQInput: document.getElementById("dash-q-input"),
         dashFromInput: document.getElementById("dash-from-input"),
@@ -1212,6 +1218,21 @@ function bindEvents() {
   if (els.navDashboardTab) {
     els.navDashboardTab.addEventListener("click", () => switchView("dashboard"));
   }
+  if (els.navBackupTab) {
+    els.navBackupTab.addEventListener("click", () => switchView("backup"));
+  }
+  if (els.backupDownloadBtn) {
+    els.backupDownloadBtn.addEventListener("click", () => {
+      window.location.href = "/api/backup/export";
+    });
+  }
+  if (els.backupRestoreForm) {
+    els.backupRestoreForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const file = els.backupFileInput?.files?.[0];
+      if (file) void restorePairedBackup(file);
+    });
+  }
   if (els.dashboardFilterForm) {
     els.dashboardFilterForm.addEventListener("submit", (e) => {
       e.preventDefault();
@@ -1501,17 +1522,47 @@ function switchView(view) {
   const isReceipts = view === "receipts";
   const isBacklog = view === "backlog";
   const isDashboard = view === "dashboard";
+  const isBackup = view === "backup";
   if (els.receiptsSection) els.receiptsSection.hidden = !isReceipts;
   if (els.backlogSection) els.backlogSection.hidden = !isBacklog;
   if (els.dashboardSection) els.dashboardSection.hidden = !isDashboard;
+  if (els.backupSection) els.backupSection.hidden = !isBackup;
   if (els.navReceiptsTab) els.navReceiptsTab.classList.toggle("active", isReceipts);
   if (els.navBacklogTab) els.navBacklogTab.classList.toggle("active", isBacklog);
   if (els.navDashboardTab) els.navDashboardTab.classList.toggle("active", isDashboard);
+  if (els.navBackupTab) els.navBackupTab.classList.toggle("active", isBackup);
   if (isBacklog) {
     void loadBacklog();
     void loadAliasSuggestions();
   } else if (isDashboard) {
     void loadDashboard();
+  }
+}
+
+async function restorePairedBackup(file) {
+  if (!els.backupStatusBanner) return;
+  els.backupStatusBanner.hidden = false;
+  els.backupStatusBanner.className = "toast";
+  els.backupStatusBanner.textContent = "Restoring backup...";
+  try {
+    const fd = new FormData();
+    fd.append("file", file);
+    const res = await fetch("/api/backup/restore", { method: "POST", body: fd });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      els.backupStatusBanner.className = "toast toast-error";
+      els.backupStatusBanner.textContent = data.detail || "Restore failed";
+      return;
+    }
+    const warnText = (data.warnings || []).length ? ` Warnings: ${data.warnings.join(" ")}` : "";
+    els.backupStatusBanner.className = data.missing_image_folder_warning ? "toast toast-warn" : "toast";
+    els.backupStatusBanner.textContent =
+      `Restored ${data.restored_receipts} receipt(s) and ${data.restored_files} image(s).${warnText}`;
+    if (els.backupFileInput) els.backupFileInput.value = "";
+    await Promise.all([loadReceipts(), loadBacklog()]);
+  } catch (err) {
+    els.backupStatusBanner.className = "toast toast-error";
+    els.backupStatusBanner.textContent = `Restore error: ${err?.message || "network error"}`;
   }
 }
 

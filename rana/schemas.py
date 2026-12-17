@@ -159,7 +159,9 @@ class ReceiptOut(BaseModel):
     updated_at: str
 
     def to_extraction(self) -> ReceiptExtraction:
-        data = {k: getattr(self, k) for k in ReceiptExtraction.model_fields if k != "readable"}
+        data = {
+            k: getattr(self, k) for k in ReceiptExtraction.model_fields if k != "readable"
+        }
         return ReceiptExtraction(**data, readable=self.status != "unreadable")
 
 
@@ -351,7 +353,15 @@ def normalize_extraction_dict(data: dict[str, Any]) -> dict[str, Any]:
         name = next(
             (
                 item[k]
-                for k in ("name", "item_name", "description", "item", "product", "title", "label")
+                for k in (
+                    "name",
+                    "item_name",
+                    "description",
+                    "item",
+                    "product",
+                    "title",
+                    "label",
+                )
                 if item.get(k)
             ),
             "",
@@ -359,7 +369,15 @@ def normalize_extraction_dict(data: dict[str, Any]) -> dict[str, Any]:
         raw_price = next(
             (
                 item[k]
-                for k in ("price", "final_price", "unit_price", "amount", "total", "line_total", "cost")
+                for k in (
+                    "price",
+                    "final_price",
+                    "unit_price",
+                    "amount",
+                    "total",
+                    "line_total",
+                    "cost",
+                )
                 if k in item
             ),
             None,
@@ -371,7 +389,9 @@ def normalize_extraction_dict(data: dict[str, Any]) -> dict[str, Any]:
                 "price": as_number(raw_price),
                 "quantity": qty,
                 "unit": str(item["unit"]).strip() if item.get("unit") else None,
-                "raw_line": str(item["raw_line"]) if item.get("raw_line") is not None else None,
+                "raw_line": str(item["raw_line"])
+                if item.get("raw_line") is not None
+                else None,
                 "chunk_index": int(item.get("chunk_index", 0) or 0),
             }
         )

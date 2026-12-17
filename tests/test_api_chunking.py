@@ -22,7 +22,9 @@ def test_long_sample_receipt_with_real_ocria_nano_chunks_and_dedupes(
     client, _, _ = app_factory(providers={"ocria-nano": real_ocria_provider})
 
     # Act
-    res = client.post("/api/receipts", files={"file": (sample_path.name, raw_bytes, "image/png")})
+    res = client.post(
+        "/api/receipts", files={"file": (sample_path.name, raw_bytes, "image/png")}
+    )
 
     # Assert
     assert res.status_code == 201
@@ -42,7 +44,9 @@ def test_short_receipt_stays_single_chunk(app_factory) -> None:
     raw_bytes = make_readable_image(fmt="PNG", width=400, height=600, seed=30)
 
     # Act
-    res = client.post("/api/receipts", files={"file": ("short.png", raw_bytes, "image/png")})
+    res = client.post(
+        "/api/receipts", files={"file": ("short.png", raw_bytes, "image/png")}
+    )
 
     # Assert
     assert res.status_code == 201
@@ -57,7 +61,8 @@ def test_short_receipt_stays_single_chunk(app_factory) -> None:
 def test_portrait_phone_photo_not_chunked_while_tall_narrow_receipt_is_chunked(
     app_factory,
 ) -> None:
-    # Arrange: 1800x2400 (aspect 1.33, resized to 1400x1867) must NOT chunk; 600x1800 (aspect 3.0) MUST chunk.
+    # Arrange: 1800x2400 (aspect 1.33, resized to 1400x1867) must NOT chunk; 600x1800
+    # (aspect 3.0) MUST chunk.
     stub_portrait = StubProvider()
     client1, _, _ = app_factory(providers={"ocria-nano": stub_portrait})
     portrait_bytes = make_readable_image(fmt="PNG", width=1800, height=2400, seed=50)
@@ -67,8 +72,12 @@ def test_portrait_phone_photo_not_chunked_while_tall_narrow_receipt_is_chunked(
     tall_bytes = make_tall_image(fmt="PNG", width=600, height=1800, seed=51)
 
     # Act
-    res_portrait = client1.post("/api/receipts", files={"file": ("portrait.png", portrait_bytes, "image/png")})
-    res_tall = client2.post("/api/receipts", files={"file": ("tall.png", tall_bytes, "image/png")})
+    res_portrait = client1.post(
+        "/api/receipts", files={"file": ("portrait.png", portrait_bytes, "image/png")}
+    )
+    res_tall = client2.post(
+        "/api/receipts", files={"file": ("tall.png", tall_bytes, "image/png")}
+    )
 
     # Assert
     assert res_portrait.status_code == 201
@@ -93,7 +102,9 @@ def test_chunking_error_falls_back_to_single_full_image_chunk(
     raw_bytes = make_tall_image(fmt="PNG", width=400, height=2000, seed=31)
 
     # Act
-    res = client.post("/api/receipts", files={"file": ("tall_fallback.png", raw_bytes, "image/png")})
+    res = client.post(
+        "/api/receipts", files={"file": ("tall_fallback.png", raw_bytes, "image/png")}
+    )
 
     # Assert
     assert res.status_code == 201
@@ -109,7 +120,9 @@ def test_partial_chunk_survival_reads_total_from_final_chunk(app_factory) -> Non
     # Arrange: 3-chunk tall image where chunk 1 fails OCR while chunks 0 and 2 succeed.
     call_idx = {"n": 0}
 
-    def handler(image_bytes: bytes, mime_type: str, timeout_s: float) -> ReceiptExtraction:
+    def handler(
+        image_bytes: bytes, mime_type: str, timeout_s: float
+    ) -> ReceiptExtraction:
         idx = call_idx["n"]
         call_idx["n"] += 1
         if idx == 0:
@@ -138,7 +151,9 @@ def test_partial_chunk_survival_reads_total_from_final_chunk(app_factory) -> Non
     raw_bytes = make_tall_image(fmt="PNG", width=400, height=2000, seed=32)
 
     # Act
-    res = client.post("/api/receipts", files={"file": ("partial.png", raw_bytes, "image/png")})
+    res = client.post(
+        "/api/receipts", files={"file": ("partial.png", raw_bytes, "image/png")}
+    )
 
     # Assert
     assert res.status_code == 201
@@ -153,24 +168,31 @@ def test_partial_chunk_survival_reads_total_from_final_chunk(app_factory) -> Non
 
 
 def test_final_chunk_failure_never_guesses_total_from_earlier_chunks(app_factory) -> None:
-    # Arrange: 3-chunk tall image where chunk 0 has TOTAL 50.00, chunk 1 succeeds, chunk 2 fails.
+    # Arrange: 3-chunk tall image where chunk 0 has TOTAL 50.00, chunk 1 succeeds, chunk 2
+    # fails.
     call_idx = {"n": 0}
 
-    def handler(image_bytes: bytes, mime_type: str, timeout_s: float) -> ReceiptExtraction:
+    def handler(
+        image_bytes: bytes, mime_type: str, timeout_s: float
+    ) -> ReceiptExtraction:
         idx = call_idx["n"]
         call_idx["n"] += 1
         if idx == 0:
             return ReceiptExtraction(
                 raw_text="STORE\nITEM A 10.00\nTOTAL 50.00",
                 merchant="STORE",
-                line_items=[LineItem(name="ITEM A", price=10.00, raw_line="ITEM A 10.00")],
+                line_items=[
+                    LineItem(name="ITEM A", price=10.00, raw_line="ITEM A 10.00")
+                ],
                 total=50.00,
                 readable=True,
             )
         if idx == 1:
             return ReceiptExtraction(
                 raw_text="ITEM B 15.00",
-                line_items=[LineItem(name="ITEM B", price=15.00, raw_line="ITEM B 15.00")],
+                line_items=[
+                    LineItem(name="ITEM B", price=15.00, raw_line="ITEM B 15.00")
+                ],
                 total=None,
                 readable=True,
             )
@@ -185,7 +207,9 @@ def test_final_chunk_failure_never_guesses_total_from_earlier_chunks(app_factory
     raw_bytes = make_tall_image(fmt="PNG", width=400, height=2000, seed=33)
 
     # Act
-    res = client.post("/api/receipts", files={"file": ("final_fail.png", raw_bytes, "image/png")})
+    res = client.post(
+        "/api/receipts", files={"file": ("final_fail.png", raw_bytes, "image/png")}
+    )
 
     # Assert
     assert res.status_code == 201
@@ -199,10 +223,13 @@ def test_final_chunk_failure_never_guesses_total_from_earlier_chunks(app_factory
 
 
 def test_final_chunk_without_total_never_guesses_total(app_factory) -> None:
-    # Arrange: 2-chunk tall image where chunk 0 has Subtotal 20.00 and chunk 1 has items but no total.
+    # Arrange: 2-chunk tall image where chunk 0 has Subtotal 20.00 and chunk 1 has items
+    # but no total.
     call_idx = {"n": 0}
 
-    def handler(image_bytes: bytes, mime_type: str, timeout_s: float) -> ReceiptExtraction:
+    def handler(
+        image_bytes: bytes, mime_type: str, timeout_s: float
+    ) -> ReceiptExtraction:
         idx = call_idx["n"]
         call_idx["n"] += 1
         if idx == 0:
@@ -210,7 +237,9 @@ def test_final_chunk_without_total_never_guesses_total(app_factory) -> None:
                 raw_text="STORE\nITEM A 20.00\nSUBTOTAL 20.00",
                 merchant="STORE",
                 subtotal=20.00,
-                line_items=[LineItem(name="ITEM A", price=20.00, raw_line="ITEM A 20.00")],
+                line_items=[
+                    LineItem(name="ITEM A", price=20.00, raw_line="ITEM A 20.00")
+                ],
                 total=None,
                 readable=True,
             )
@@ -230,7 +259,9 @@ def test_final_chunk_without_total_never_guesses_total(app_factory) -> None:
     raw_bytes = make_tall_image(fmt="PNG", width=400, height=1600, seed=34)
 
     # Act
-    res = client.post("/api/receipts", files={"file": ("no_total.png", raw_bytes, "image/png")})
+    res = client.post(
+        "/api/receipts", files={"file": ("no_total.png", raw_bytes, "image/png")}
+    )
 
     # Assert
     assert res.status_code == 201

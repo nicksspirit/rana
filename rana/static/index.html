@@ -32,6 +32,7 @@
           Backlog <span id="nav-backlog-count" class="nav-count" hidden>0</span>
         </button>
         <button id="nav-dashboard-tab" class="nav-tab" type="button" data-view="dashboard">Dashboard</button>
+        <button id="nav-backup-tab" class="nav-tab" type="button" data-view="backup">Backup</button>
       </nav>
 
       <div class="topbar-controls">
@@ -210,6 +211,33 @@
       </form>
 
       <div id="dashboard-content"></div>
+    </section>
+
+    <section class="sheet ledger-section" id="backup-section" aria-labelledby="backup-heading" hidden>
+      <div class="section-header">
+        <div class="section-header-left">
+          <h2 id="backup-heading" class="section-title">Paired Backup &amp; Restore</h2>
+        </div>
+      </div>
+
+      <div id="backup-status-banner" class="toast" role="status" aria-live="polite" hidden></div>
+
+      <div class="habits-grid">
+        <div class="habit-card">
+          <h3 class="sub-title">Export paired backup</h3>
+          <p class="section-sub">Download <code>rana.db</code> and all receipt images together as a single <code>.zip</code> archive.</p>
+          <button id="backup-download-btn" class="btn btn-primary btn-sm" type="button">Download paired backup (.zip)</button>
+        </div>
+
+        <div class="habit-card">
+          <h3 class="sub-title">Restore paired backup</h3>
+          <p class="section-sub">Restore a previously exported <code>.zip</code> backup. Missing image folders will be flagged clearly.</p>
+          <form id="backup-restore-form" class="dashboard-filters">
+            <input id="backup-file-input" class="input-control" type="file" accept=".zip,application/zip" required aria-label="Backup zip file">
+            <button class="btn btn-secondary btn-sm" type="submit">Restore backup</button>
+          </form>
+        </div>
+      </div>
     </section>
   </main>
 

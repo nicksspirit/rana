@@ -15,7 +15,10 @@ class _BrokenEmbedder:
 
 def test_ingest_normalizes_grocery_shorthand_and_preserves_unknowns(app_factory) -> None:
     ext = ReceiptExtraction(
-        raw_text="WINCO FOODS\nPPR,BELL GRN 1.29\nORG MLK 1GAL 5.99\nORG MLK 1/2GAL 3.49\nXYZQQQ 999 4.20\nTOTAL 14.97",
+        raw_text=(
+            "WINCO FOODS\nPPR,BELL GRN 1.29\nORG MLK 1GAL 5.99\nORG MLK 1/2GAL "
+            "3.49\nXYZQQQ 999 4.20\nTOTAL 14.97"
+        ),
         merchant="WinCo Foods",
         address="1234 NE 102nd Ave",
         total=14.97,
@@ -60,10 +63,15 @@ def test_ingest_normalizes_grocery_shorthand_and_preserves_unknowns(app_factory)
 
     variants_res = client.get("/api/items/variants?parent=Milk")
     assert variants_res.status_code == 200
-    assert any(v["canonical_name"] == "1-gallon organic milk" for v in variants_res.json()["variants"])
+    assert any(
+        v["canonical_name"] == "1-gallon organic milk"
+        for v in variants_res.json()["variants"]
+    )
 
 
-def test_grocery_cross_store_sharing_vs_restaurant_location_isolation(app_factory) -> None:
+def test_grocery_cross_store_sharing_vs_restaurant_location_isolation(
+    app_factory,
+) -> None:
     winco_ext = ReceiptExtraction(
         raw_text="WINCO\nPPR,BELL GRN 1.00\nTOTAL 1.00",
         merchant="WinCo Foods",
@@ -99,28 +107,47 @@ def test_grocery_cross_store_sharing_vs_restaurant_location_isolation(app_factor
             self._results = results
             self._idx = 0
 
-        def extract(self, image_bytes: bytes, mime_type: str, *, timeout_s: float = 30.0) -> ReceiptExtraction:
+        def extract(
+            self, image_bytes: bytes, mime_type: str, *, timeout_s: float = 30.0
+        ) -> ReceiptExtraction:
             res = self._results[self._idx]
             self._idx += 1
             return res
 
     client, _, _ = app_factory(
-        providers={"ocria-nano": _SeqStub([winco_ext, safeway_ext, burger_a_ext, burger_b_ext])}
+        providers={
+            "ocria-nano": _SeqStub([winco_ext, safeway_ext, burger_a_ext, burger_b_ext])
+        }
     )
 
-    r1 = client.post("/api/receipts", files={"file": ("1.jpg", make_readable_image(fmt="JPEG", seed=1), "image/jpeg")}).json()
-    r2 = client.post("/api/receipts", files={"file": ("2.jpg", make_readable_image(fmt="JPEG", seed=2), "image/jpeg")}).json()
+    r1 = client.post(
+        "/api/receipts",
+        files={"file": ("1.jpg", make_readable_image(fmt="JPEG", seed=1), "image/jpeg")},
+    ).json()
+    r2 = client.post(
+        "/api/receipts",
+        files={"file": ("2.jpg", make_readable_image(fmt="JPEG", seed=2), "image/jpeg")},
+    ).json()
     assert r1["line_items"][0]["variant_id"] == r2["line_items"][0]["variant_id"]
 
-    b1 = client.post("/api/receipts", files={"file": ("3.jpg", make_readable_image(fmt="JPEG", seed=3), "image/jpeg")}).json()
-    b2 = client.post("/api/receipts", files={"file": ("4.jpg", make_readable_image(fmt="JPEG", seed=4), "image/jpeg")}).json()
+    b1 = client.post(
+        "/api/receipts",
+        files={"file": ("3.jpg", make_readable_image(fmt="JPEG", seed=3), "image/jpeg")},
+    ).json()
+    b2 = client.post(
+        "/api/receipts",
+        files={"file": ("4.jpg", make_readable_image(fmt="JPEG", seed=4), "image/jpeg")},
+    ).json()
     assert b1["store_type"] == "restaurant"
     assert b2["store_type"] == "restaurant"
     assert b1["line_items"][0]["canonical_name"] == "cheeseburger"
     assert b2["line_items"][0]["canonical_name"] == "cheeseburger"
     assert b1["line_items"][0]["parent_category"] == "Burger"
     assert b1["line_items"][0]["variant_id"] != b2["line_items"][0]["variant_id"]
-    assert b1["line_items"][0]["restaurant_scope_key"] != b2["line_items"][0]["restaurant_scope_key"]
+    assert (
+        b1["line_items"][0]["restaurant_scope_key"]
+        != b2["line_items"][0]["restaurant_scope_key"]
+    )
 
 
 def test_store_alias_crud_and_two_level_flattening(app_factory) -> None:
@@ -148,7 +175,12 @@ def test_store_alias_crud_and_two_level_flattening(app_factory) -> None:
     assert alias_data["parent_category"] == "Frozen"
     assert alias_data["subcategory"] == "Chicken"
 
-    rec = client.post("/api/receipts", files={"file": ("tj.jpg", make_readable_image(fmt="JPEG", seed=11), "image/jpeg")})
+    rec = client.post(
+        "/api/receipts",
+        files={
+            "file": ("tj.jpg", make_readable_image(fmt="JPEG", seed=11), "image/jpeg")
+        },
+    )
     assert rec.status_code == 201
     item = rec.json()["line_items"][0]
     assert item["canonical_name"] == "mandarin orange chicken"
@@ -164,7 +196,9 @@ def test_store_alias_crud_and_two_level_flattening(app_factory) -> None:
     assert deleted.json()["deleted"] is True
 
 
-def test_normalization_failure_preserves_ocr_receipt_and_flags_failure(app_factory) -> None:
+def test_normalization_failure_preserves_ocr_receipt_and_flags_failure(
+    app_factory,
+) -> None:
     ext = ReceiptExtraction(
         raw_text="SAFEWAY\nARTISAN KOMBUCHA 16OZ 3.99\nTOTAL 3.99",
         merchant="Safeway",
@@ -174,7 +208,12 @@ def test_normalization_failure_preserves_ocr_receipt_and_flags_failure(app_facto
     client, _, _ = app_factory(providers={"ocria-nano": StubProvider(result=ext)})
     client.app.state.container.pipeline.embedder = _BrokenEmbedder()
 
-    res = client.post("/api/receipts", files={"file": ("safe.jpg", make_readable_image(fmt="JPEG", seed=22), "image/jpeg")})
+    res = client.post(
+        "/api/receipts",
+        files={
+            "file": ("safe.jpg", make_readable_image(fmt="JPEG", seed=22), "image/jpeg")
+        },
+    )
     assert res.status_code == 201
     body = res.json()
     assert body["status"] == "ok"
@@ -187,7 +226,9 @@ def test_normalization_failure_preserves_ocr_receipt_and_flags_failure(app_facto
     assert body["line_items"][0]["normalization_status"] == "failed"
 
 
-def test_other_store_and_restaurant_validation_and_size_distinction_api(app_factory) -> None:
+def test_other_store_and_restaurant_validation_and_size_distinction_api(
+    app_factory,
+) -> None:
     ext_other = ReceiptExtraction(
         raw_text="SEPHORA\nLIP BALM 12.00\nTOTAL 12.00",
         merchant="Sephora",
@@ -195,7 +236,10 @@ def test_other_store_and_restaurant_validation_and_size_distinction_api(app_fact
         line_items=[LineItem(name="LIP BALM", price=12.00)],
     )
     ext_cafe = ReceiptExtraction(
-        raw_text="CORNER CAFE\n12OZ LATTE 4.50\n16OZ LATTE 5.25\nCHICKEN PLATTER 14.00\nTOTAL 23.75",
+        raw_text=(
+            "CORNER CAFE\n12OZ LATTE 4.50\n16OZ LATTE 5.25\nCHICKEN PLATTER "
+            "14.00\nTOTAL 23.75"
+        ),
         merchant="Corner Cafe",
         address="100 Main St",
         total=23.75,
@@ -224,17 +268,35 @@ def test_other_store_and_restaurant_validation_and_size_distinction_api(app_fact
 
     custom = client.post(
         "/api/aliases/variants",
-        json={"canonical_name": "Custom Soap", "item_type": "other", "parent_category": "Personal Care"},
+        json={
+            "canonical_name": "Custom Soap",
+            "item_type": "other",
+            "parent_category": "Personal Care",
+        },
     )
     assert custom.status_code == 201
     variants = client.get("/api/aliases/variants").json()["variants"]
     assert len(variants) > 5
 
-    r_other = client.post("/api/receipts", files={"file": ("sephora.jpg", make_readable_image(fmt="JPEG", seed=31), "image/jpeg")})
+    r_other = client.post(
+        "/api/receipts",
+        files={
+            "file": (
+                "sephora.jpg",
+                make_readable_image(fmt="JPEG", seed=31),
+                "image/jpeg",
+            )
+        },
+    )
     assert r_other.status_code == 201
     assert r_other.json()["store_type"] == "other"
 
-    r_cafe = client.post("/api/receipts", files={"file": ("cafe.jpg", make_readable_image(fmt="JPEG", seed=32), "image/jpeg")})
+    r_cafe = client.post(
+        "/api/receipts",
+        files={
+            "file": ("cafe.jpg", make_readable_image(fmt="JPEG", seed=32), "image/jpeg")
+        },
+    )
     assert r_cafe.status_code == 201
     items = r_cafe.json()["line_items"]
     assert items[0]["canonical_name"] == "12 oz latte"

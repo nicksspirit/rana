@@ -8,11 +8,14 @@ from typing import Literal
 from rana.schemas import LineItem, ReceiptExtraction
 
 DistanceFn = Callable[[str, str, int], int]
-LineCategory = Literal["subtotal", "tax", "total", "fallback_total", "tender", "fee", "skip", "item"]
+LineCategory = Literal[
+    "subtotal", "tax", "total", "fallback_total", "tender", "fee", "skip", "item"
+]
 
 
 def _stdlib_osa_distance(a: str, b: str, max_dist: int = 2) -> int:
-    """Pure-Python bounded Optimal String Alignment fallback (returns max_dist + 1 above cutoff)."""
+    """Pure-Python bounded Optimal String Alignment fallback (returns max_dist + 1 above
+    cutoff)."""
     if a == b:
         return 0
     la, lb = len(a), len(b)
@@ -196,12 +199,58 @@ _STREET_SUFFIX_RE = re.compile(
 )
 _US_STATES: frozenset[str] = frozenset(
     {
-        "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA",
-        "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD",
-        "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ",
-        "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC",
-        "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY",
-        "DC", "PR",
+        "AL",
+        "AK",
+        "AZ",
+        "AR",
+        "CA",
+        "CO",
+        "CT",
+        "DE",
+        "FL",
+        "GA",
+        "HI",
+        "ID",
+        "IL",
+        "IN",
+        "IA",
+        "KS",
+        "KY",
+        "LA",
+        "ME",
+        "MD",
+        "MA",
+        "MI",
+        "MN",
+        "MS",
+        "MO",
+        "MT",
+        "NE",
+        "NV",
+        "NH",
+        "NJ",
+        "NM",
+        "NY",
+        "NC",
+        "ND",
+        "OH",
+        "OK",
+        "OR",
+        "PA",
+        "RI",
+        "SC",
+        "SD",
+        "TN",
+        "TX",
+        "UT",
+        "VT",
+        "VA",
+        "WA",
+        "WV",
+        "WI",
+        "WY",
+        "DC",
+        "PR",
     }
 )
 _CITY_STATE_ZIP_RE = re.compile(
@@ -216,8 +265,12 @@ _DATE_RE = re.compile(
 )
 _CARD_LAST4_PATTERNS = (
     re.compile(r"(?i)card\s*(?:number|num|#|(?:no\.?))?\s*[:#]?\s*[*xX0-9\-]*(\d{4})\b"),
-    re.compile(r"(?i)(?:acct|account)\s*(?:#|no\.?)?\s*[:#]?\s*[*xX]{2,}[\s\-*xX]*(\d{4})\b"),
-    re.compile(r"(?i)(?:visa|mastercard|mc|amex|discover|debit|credit)\s*(?:[*xX\-]+\s*)+(\d{4})\b"),
+    re.compile(
+        r"(?i)(?:acct|account)\s*(?:#|no\.?)?\s*[:#]?\s*[*xX]{2,}[\s\-*xX]*(\d{4})\b"
+    ),
+    re.compile(
+        r"(?i)(?:visa|mastercard|mc|amex|discover|debit|credit)\s*(?:[*xX\-]+\s*)+(\d{4})\b"
+    ),
     re.compile(r"(?i)ending\s+in\s+(\d{4})\b"),
     re.compile(r"[*xX]{4,}[\s\-]*(\d{4})\b"),
 )
@@ -226,7 +279,9 @@ _COSTCO_MARKERS_RE = re.compile(
     r"\b(?:COSTCO|KIRKLAND|BOTTOM\s+OF\s+BASKET|BOB\s+COUNT|INSTANT\s+SAVINGS|KS\s+[A-Z])\b",
     re.IGNORECASE,
 )
-_QTY_UNIT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(lb|oz|kg|g|ct|pk|ea)?\b\s*(?:@|x)?\s*", re.IGNORECASE)
+_QTY_UNIT_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(lb|oz|kg|g|ct|pk|ea)?\b\s*(?:@|x)?\s*", re.IGNORECASE
+)
 
 
 @dataclass(frozen=True)
@@ -251,7 +306,12 @@ _MERCHANT_SPECS: tuple[MerchantSpec, ...] = (
     MerchantSpec("MCDONALD'S", (("mcdonalds",),), max_dist=1),
     MerchantSpec(
         "CHICK-FIL-A",
-        (("chick", "fil", "a"), ("chick", "fila"), ("chickfila",), ("welcome", "to", "chick")),
+        (
+            ("chick", "fil", "a"),
+            ("chick", "fila"),
+            ("chickfila",),
+            ("welcome", "to", "chick"),
+        ),
         max_dist=1,
         scan_all_lines=True,
     ),
@@ -298,7 +358,9 @@ def _has_non_total_qualifier(tokens: tuple[str, ...], dist_fn: DistanceFn) -> bo
     return False
 
 
-def _is_subtotal(tokens: tuple[str, ...], norm: str, compact: str, dist_fn: DistanceFn) -> bool:
+def _is_subtotal(
+    tokens: tuple[str, ...], norm: str, compact: str, dist_fn: DistanceFn
+) -> bool:
     if "subtotal" in tokens or "sub total" in norm:
         return True
     return len(tokens) <= 2 and len(compact) >= 6 and dist_fn(compact, "subtotal", 2) <= 2
@@ -310,32 +372,62 @@ def _is_tax(tokens: tuple[str, ...], norm: str, *, after_subtotal: bool) -> bool
     if not after_subtotal:
         return False
     return norm in {"ax", "tx"} or (
-        len(tokens) == 2 and tokens[0] in {"sales", "state", "est"} and tokens[1] in {"ax", "tx"}
+        len(tokens) == 2
+        and tokens[0] in {"sales", "state", "est"}
+        and tokens[1] in {"ax", "tx"}
     )
 
 
 def _is_fee(tokens: tuple[str, ...], norm: str, dist_fn: DistanceFn) -> bool:
     if "crv" in tokens or "deposit" in tokens:
         return True
-    if any(p in norm for p in ("delivery fee", "service fee", "bag fee", "bottle deposit", "env fee", "environmental fee")):
+    if any(
+        p in norm
+        for p in (
+            "delivery fee",
+            "service fee",
+            "bag fee",
+            "bottle deposit",
+            "env fee",
+            "environmental fee",
+        )
+    ):
         return True
-    if len(tokens) == 1 and len(tokens[0]) >= 7 and tokens[0][0] == "d" and dist_fn(tokens[0], "deposit", 1) <= 1:
+    if (
+        len(tokens) == 1
+        and len(tokens[0]) >= 7
+        and tokens[0][0] == "d"
+        and dist_fn(tokens[0], "deposit", 1) <= 1
+    ):
         return True
     return (
         len(tokens) == 2
         and tokens[1] == "fee"
-        and any(tokens[0][0] == p[0] and dist_fn(tokens[0], p, 1) <= 1 for p in ("delivery", "service", "environmental"))
+        and any(
+            tokens[0][0] == p[0] and dist_fn(tokens[0], p, 1) <= 1
+            for p in ("delivery", "service", "environmental")
+        )
     )
 
 
-def _is_total(tokens: tuple[str, ...], *, after_subtotal: bool, dist_fn: DistanceFn) -> bool:
+def _is_total(
+    tokens: tuple[str, ...], *, after_subtotal: bool, dist_fn: DistanceFn
+) -> bool:
     if _has_non_total_qualifier(tokens, dist_fn):
         return False
     if len(tokens) == 1:
         return _is_total_word(tokens[0], dist_fn)
-    if 2 <= len(tokens) <= 3 and _is_total_word(tokens[-1], dist_fn) and all(t in _TOTAL_PREFIX_WORDS for t in tokens[:-1]):
+    if (
+        2 <= len(tokens) <= 3
+        and _is_total_word(tokens[-1], dist_fn)
+        and all(t in _TOTAL_PREFIX_WORDS for t in tokens[:-1])
+    ):
         return True
-    if 2 <= len(tokens) <= 3 and _is_total_word(tokens[0], dist_fn) and all(t in _TOTAL_SUFFIX_WORDS for t in tokens[1:]):
+    if (
+        2 <= len(tokens) <= 3
+        and _is_total_word(tokens[0], dist_fn)
+        and all(t in _TOTAL_SUFFIX_WORDS for t in tokens[1:])
+    ):
         return True
     if len(tokens) == 2 and _is_total_word(tokens[0], dist_fn):
         second = tokens[1]
@@ -354,7 +446,12 @@ def _is_fallback_total(tokens: tuple[str, ...], norm: str, dist_fn: DistanceFn) 
         return False
     if {"account", "rewards", "loyalty"} & set(tokens):
         return False
-    if "balance" in tokens or "amount due" in norm or "payment amount" in norm or norm in {"amount", "amt", "amt due"}:
+    if (
+        "balance" in tokens
+        or "amount due" in norm
+        or "payment amount" in norm
+        or norm in {"amount", "amt", "amt due"}
+    ):
         return True
     if len(tokens) == 1:
         tok = tokens[0]
@@ -368,7 +465,13 @@ def _is_fallback_total(tokens: tuple[str, ...], norm: str, dist_fn: DistanceFn) 
 def _is_tender(tokens: tuple[str, ...], dist_fn: DistanceFn) -> bool:
     if not tokens:
         return False
-    core = tokens[:-1] if len(tokens) >= 2 and tokens != ("master", "card") and tokens[-1] in {"card", "credit", "debit"} else tokens
+    core = (
+        tokens[:-1]
+        if len(tokens) >= 2
+        and tokens != ("master", "card")
+        and tokens[-1] in {"card", "credit", "debit"}
+        else tokens
+    )
     if core in _TENDER_CORES:
         return True
     if len(core) == 1:
@@ -384,7 +487,9 @@ def _is_tender(tokens: tuple[str, ...], dist_fn: DistanceFn) -> bool:
     return False
 
 
-def _is_skip(tokens: tuple[str, ...], norm: str, label: str, raw_line: str, dist_fn: DistanceFn) -> bool:
+def _is_skip(
+    tokens: tuple[str, ...], norm: str, label: str, raw_line: str, dist_fn: DistanceFn
+) -> bool:
     if "@" in raw_line or not re.search(r"[A-Za-z]{2}", label):
         return True
     if re.search(r"(?i)\bref\s*#", raw_line or label):
@@ -449,7 +554,9 @@ def _is_merchant_candidate(cleaned: str) -> bool:
         or re.search(r"#\s*\d+\s*$", cleaned)
     ):
         return False
-    return bool(re.search(r"[A-Za-z]{2,}", cleaned) and not re.match(r"^[\d\s\-().]+$", cleaned))
+    return bool(
+        re.search(r"[A-Za-z]{2,}", cleaned) and not re.match(r"^[\d\s\-().]+$", cleaned)
+    )
 
 
 def _extract_merchant(lines: list[str], dist_fn: DistanceFn = osa_distance) -> str | None:
@@ -457,11 +564,15 @@ def _extract_merchant(lines: list[str], dist_fn: DistanceFn = osa_distance) -> s
 
     # Pass 1: Exact contiguous phrase match
     for spec in _MERCHANT_SPECS:
-        limit = len(tokenized_lines) if spec.scan_all_lines else min(8, len(tokenized_lines))
+        limit = (
+            len(tokenized_lines) if spec.scan_all_lines else min(8, len(tokenized_lines))
+        )
         for tokens in tokenized_lines[:limit]:
             for phrase in spec.phrases:
                 k = len(phrase)
-                if len(tokens) >= k and any(tokens[i : i + k] == phrase for i in range(len(tokens) - k + 1)):
+                if len(tokens) >= k and any(
+                    tokens[i : i + k] == phrase for i in range(len(tokens) - k + 1)
+                ):
                     return spec.canonical
 
     # Pass 2: Costco bare WHOLESALE heuristic
@@ -475,7 +586,9 @@ def _extract_merchant(lines: list[str], dist_fn: DistanceFn = osa_distance) -> s
     for spec in _MERCHANT_SPECS:
         if spec.max_dist <= 0:
             continue
-        limit = len(tokenized_lines) if spec.scan_all_lines else min(8, len(tokenized_lines))
+        limit = (
+            len(tokenized_lines) if spec.scan_all_lines else min(8, len(tokenized_lines))
+        )
         for tokens in tokenized_lines[:limit]:
             for phrase in spec.phrases:
                 k = len(phrase)
@@ -486,15 +599,19 @@ def _extract_merchant(lines: list[str], dist_fn: DistanceFn = osa_distance) -> s
                     if (
                         all(w[0] == p[0] for w, p in zip(win, phrase))
                         and all(len(w) >= max(1, len(p) - 1) for w, p in zip(win, phrase))
-                        and sum(dist_fn(w, p, spec.max_dist) for w, p in zip(win, phrase)) <= spec.max_dist
+                        and sum(dist_fn(w, p, spec.max_dist) for w, p in zip(win, phrase))
+                        <= spec.max_dist
                     ):
                         return spec.canonical
 
-    # Pass 4: Address-anchored local store fallback (closest valid line above street address)
+    # Pass 4: Address-anchored local store fallback (closest valid line above street
+    # address)
     addr_idx: int | None = None
     for idx, ln in enumerate(lines[:10]):
         if (re.search(r"\b\d{1,6}\s+.+", ln) and _STREET_SUFFIX_RE.search(ln)) or (
-            idx + 1 < len(lines) and _looks_like_street_line(ln) and _is_city_state_line(lines[idx + 1])
+            idx + 1 < len(lines)
+            and _looks_like_street_line(ln)
+            and _is_city_state_line(lines[idx + 1])
         ):
             addr_idx = idx
             break
@@ -530,7 +647,11 @@ def _looks_like_street_line(line: str) -> bool:
         return False
     if not (has_suffix or has_number):
         _, norm, _ = _normalize_label(cleaned)
-        if any(" ".join(phrase) == norm for spec in _MERCHANT_SPECS for phrase in spec.phrases):
+        if any(
+            " ".join(phrase) == norm
+            for spec in _MERCHANT_SPECS
+            for phrase in spec.phrases
+        ):
             return False
     return True
 
@@ -570,7 +691,9 @@ def _extract_card_last4(text: str) -> str | None:
     return None
 
 
-def _parse_item_line(label: str, value: float, raw_line: str, chunk_index: int) -> LineItem | None:
+def _parse_item_line(
+    label: str, value: float, raw_line: str, chunk_index: int
+) -> LineItem | None:
     qty = None
     unit = None
     qm = _QTY_UNIT_RE.match(label)
@@ -642,7 +765,8 @@ def parse_receipt_text(text: str, *, chunk_index: int = 0) -> ReceiptExtraction:
                 fees_total = round(fees_total + value, 2)
                 has_fees = True
             case "total":
-                # Take the LAST total line (handles multi-step totals like Sales Total -> TOTAL).
+                # Take the LAST total line (handles multi-step totals like Sales Total ->
+                # TOTAL).
                 total = value
             case "fallback_total":
                 fallback_total = value
@@ -655,7 +779,11 @@ def parse_receipt_text(text: str, *, chunk_index: int = 0) -> ReceiptExtraction:
                 if item is not None:
                     items.append(item)
 
-    final_total = total if total is not None else (fallback_total if fallback_total is not None else tender_total)
+    final_total = (
+        total
+        if total is not None
+        else (fallback_total if fallback_total is not None else tender_total)
+    )
     return ReceiptExtraction.model_validate(
         {
             "raw_text": text or "",

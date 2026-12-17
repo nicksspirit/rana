@@ -4,11 +4,14 @@ import re
 
 from rana.schemas import LineItem, ReceiptExtraction
 
-# Phone numbers: optional label (Main:, Rx:, Tel:, Ph:, Phone:, Fax:) + optional +1/1 + area code + 7 digits
+# Phone numbers: optional label (Main:, Rx:, Tel:, Ph:, Phone:, Fax:) + optional +1/1 +
+# area code + 7 digits
 _PHONE_RE = re.compile(
     r"(?i)\b(?:main|rx|tel|telephone|ph|phone|fax)[ \t]*[:#]?[ \t]*"
-    r"(?:(?:\+?1[ \t.\-]?)?(?:\(\d{3}\)|\d{3})[ \t.\-]?\d{3}[ \t.\-]?\d{4}|\d{3}[ \t.\-]\d{4})\b"
-    r"|(?:\+?1[ \t.\-])?(?:\(\d{3}\)[ \t]*\d{3}[ \t.\-]\d{4}|\b\d{3}[ \t.\-]\d{3}[ \t.\-]\d{4}\b)"
+    r"(?:(?:\+?1[ \t.\-]?)?(?:\(\d{3}\)|\d{3})[ \t.\-]?\d{3}[ \t.\-]?\d{4}|\d{3}[ "
+    r"\t.\-]\d{4})\b"
+    r"|(?:\+?1[ \t.\-])?(?:\(\d{3}\)[ \t]*\d{3}[ \t.\-]\d{4}|\b\d{3}[ \t.\-]\d{3}[ "
+    r"\t.\-]\d{4}\b)"
 )
 
 # Loyalty / rewards / member / club card / account numbers
@@ -20,14 +23,21 @@ _LOYALTY_LINE_RE = re.compile(
 
 # Payment card numbers (masked or long digit sequences associated with card/acct/ending)
 _CARD_MASK_RE = re.compile(
-    r"(?i)(?:(?:\*{2,}|x{2,}|#[ \t]*[*xX])[ \t]*[\d*xX \t\-]{4,}|[*xX]{4,}|\b\d{4}[ \t\-*xX]{1,4}\d{4}[ \t\-*xX]{1,4}\d{4}(?:[ \t\-]?\d{4})?\b)"
+    (
+        r"(?i)(?:(?:\*{2,}|x{2,}|#[ \t]*[*xX])[ \t]*[\d*xX \t\-]{4,}|[*xX]{4,}|\b\d{4}[ "
+        r"\t\-*xX]{1,4}\d{4}[ \t\-*xX]{1,4}\d{4}(?:[ \t\-]?\d{4})?\b)"
+    )
 )
 _CARD_LABEL_NUM_RE = re.compile(
-    r"(?i)\b(card|acct|account|visa|mastercard|mc|amex|discover|debit|credit)[ \t]*(?:#|no\.?|num(?:ber)?|ending[ \t]+in)?[ \t]*[:#]?[ \t]*[*xX\d\-]{4,}"
+    (
+        r"(?i)\b(card|acct|account|visa|mastercard|mc|amex|discover|debit|credit)[ "
+        r"\t]*(?:#|no\.?|num(?:ber)?|ending[ \t]+in)?[ \t]*[:#]?[ \t]*[*xX\d\-]{4,}"
+    )
 )
 
 
-# (pattern, keep_prefix_group): when set, group N is preserved (e.g. "VISA ****1234" -> "VISA").
+# (pattern, keep_prefix_group): when set, group N is preserved (e.g. "VISA ****1234" ->
+# "VISA").
 _PII_RULES: tuple[tuple[re.Pattern[str], int | None], ...] = (
     (_PHONE_RE, None),
     (_LOYALTY_LINE_RE, None),

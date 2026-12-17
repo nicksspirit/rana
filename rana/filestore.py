@@ -180,31 +180,43 @@ class S3FileStore:
 
     def save(self, key: str, data: bytes) -> str:
         cleaned = clean_key(key)
-        self._get_client().put_object(Bucket=self.bucket, Key=self._object_key(cleaned), Body=data)
+        self._get_client().put_object(
+            Bucket=self.bucket, Key=self._object_key(cleaned), Body=data
+        )
         return cleaned
 
     def read_bytes(self, key: str) -> bytes:
         cleaned = clean_key(key)
         try:
-            resp = self._get_client().get_object(Bucket=self.bucket, Key=self._object_key(cleaned))
+            resp = self._get_client().get_object(
+                Bucket=self.bucket, Key=self._object_key(cleaned)
+            )
         except Exception as exc:
             if self._is_not_found(exc):
                 raise FileNotFoundError(cleaned) from exc
             raise
         body = resp["Body"]
         if hasattr(body, "read"):
-            with contextlib.closing(body) if hasattr(body, "close") else contextlib.nullcontext(body):
+            with (
+                contextlib.closing(body)
+                if hasattr(body, "close")
+                else contextlib.nullcontext(body)
+            ):
                 return body.read()
         return bytes(body)
 
     def delete(self, key: str) -> None:
         cleaned = clean_key(key)
-        self._get_client().delete_object(Bucket=self.bucket, Key=self._object_key(cleaned))
+        self._get_client().delete_object(
+            Bucket=self.bucket, Key=self._object_key(cleaned)
+        )
 
     def exists(self, key: str) -> bool:
         cleaned = clean_key(key)
         try:
-            self._get_client().head_object(Bucket=self.bucket, Key=self._object_key(cleaned))
+            self._get_client().head_object(
+                Bucket=self.bucket, Key=self._object_key(cleaned)
+            )
             return True
         except Exception as exc:
             if self._is_not_found(exc):
@@ -222,7 +234,11 @@ class S3FileStore:
             resp = client.list_objects_v2(**kwargs)
             for item in resp.get("Contents", ()):
                 raw_key = str(item.get("Key", ""))
-                rel = raw_key[len(self.prefix):] if self.prefix and raw_key.startswith(self.prefix) else raw_key
+                rel = (
+                    raw_key[len(self.prefix) :]
+                    if self.prefix and raw_key.startswith(self.prefix)
+                    else raw_key
+                )
                 if rel and "/" not in rel and not rel.startswith("."):
                     keys.append(rel)
             if not resp.get("IsTruncated"):
@@ -237,7 +253,9 @@ def build_file_store(settings: Settings) -> FileStore:
             return LocalFileStore(settings.image_dir)
         case "s3":
             if not settings.s3_bucket:
-                raise ValueError("RANA_S3_BUCKET must be set when RANA_STORAGE_BACKEND='s3'")
+                raise ValueError(
+                    "RANA_S3_BUCKET must be set when RANA_STORAGE_BACKEND='s3'"
+                )
             return S3FileStore(
                 bucket=settings.s3_bucket,
                 prefix=settings.s3_prefix,

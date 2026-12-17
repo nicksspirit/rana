@@ -18,7 +18,9 @@ from rana.schemas import LineItem, ReceiptExtraction
 def test_normalize_address_key_and_missing_cases() -> None:
     assert normalize_address_key("123 Main Street") == "123 main st"
     assert normalize_address_key("123 Main St., Portland, OR 97205") == "123 main st"
-    assert normalize_address_key("3810 SE Hawthorne Boulevard") == "3810 se hawthorne blvd"
+    assert (
+        normalize_address_key("3810 SE Hawthorne Boulevard") == "3810 se hawthorne blvd"
+    )
 
     # Store-number-only and city-only lines count as missing
     assert normalize_address_key("Store #1234") is None
@@ -143,9 +145,15 @@ def test_apply_sticky_edits_preserves_human_overrides() -> None:
 
 def test_find_alias_promotion_candidate_three_receipt_rule() -> None:
     events = [
-        AliasEditEvent(1, "winco", "WF ORG MLK", "wf org mlk", "1-gallon organic milk", 1, "grocery"),
-        AliasEditEvent(2, "winco", "WF ORG MLK", "wf org mlk", "1-gallon organic milk", 1, "grocery"),
-        AliasEditEvent(3, "winco", "WF ORG MLK", "wf org mlk", "1-gallon organic milk", 1, "grocery"),
+        AliasEditEvent(
+            1, "winco", "WF ORG MLK", "wf org mlk", "1-gallon organic milk", 1, "grocery"
+        ),
+        AliasEditEvent(
+            2, "winco", "WF ORG MLK", "wf org mlk", "1-gallon organic milk", 1, "grocery"
+        ),
+        AliasEditEvent(
+            3, "winco", "WF ORG MLK", "wf org mlk", "1-gallon organic milk", 1, "grocery"
+        ),
         # Only 2 distinct receipts -> should not trigger
         AliasEditEvent(1, "winco", "X ITEM", "x item", "other", 2, "grocery"),
         AliasEditEvent(1, "winco", "X ITEM", "x item", "other", 2, "grocery"),

@@ -14,9 +14,12 @@ def test_physical_address_duplicate_detection_and_resolution(app_factory) -> Non
             total=4.00,
             line_items=[LineItem(name="MILK", price=4.00)],
         ),
-        # Same normalized address + date + total -> suspected_duplicate (never auto-deleted!)
+        # Same normalized address + date + total -> suspected_duplicate (never
+        # auto-deleted!)
         ReceiptExtraction(
-            raw_text="SAFEWAY\n123 Main St., Portland, OR\n03/14/2026\nMILK 4.00\nTOTAL 4.00",
+            raw_text=(
+                "SAFEWAY\n123 Main St., Portland, OR\n03/14/2026\nMILK 4.00\nTOTAL 4.00"
+            ),
             merchant="Safeway",
             address="123 Main St., Portland, OR",
             receipt_date="03/14/2026",
@@ -51,25 +54,39 @@ def test_physical_address_duplicate_detection_and_resolution(app_factory) -> Non
 
     client, _, _ = app_factory(providers={"ocria-nano": StubProvider(handler=_next)})
 
-    r1 = client.post("/api/receipts", files={"file": ("r1.jpg", make_readable_image(fmt="JPEG", seed=1), "image/jpeg")}).json()
+    r1 = client.post(
+        "/api/receipts",
+        files={"file": ("r1.jpg", make_readable_image(fmt="JPEG", seed=1), "image/jpeg")},
+    ).json()
     assert r1["duplicate_status"] == "checked_clear"
 
-    r2 = client.post("/api/receipts", files={"file": ("r2.jpg", make_readable_image(fmt="JPEG", seed=2), "image/jpeg")}).json()
+    r2 = client.post(
+        "/api/receipts",
+        files={"file": ("r2.jpg", make_readable_image(fmt="JPEG", seed=2), "image/jpeg")},
+    ).json()
     assert r2["duplicate_status"] == "suspected_duplicate"
     assert r2["duplicate_of_receipt_id"] == r1["id"]
     assert r2["needs_review"] is True
     assert r2["excluded_from_stats"] is True
 
-    r3 = client.post("/api/receipts", files={"file": ("r3.jpg", make_readable_image(fmt="JPEG", seed=3), "image/jpeg")}).json()
+    r3 = client.post(
+        "/api/receipts",
+        files={"file": ("r3.jpg", make_readable_image(fmt="JPEG", seed=3), "image/jpeg")},
+    ).json()
     assert r3["duplicate_status"] == "checked_clear"
 
-    r4 = client.post("/api/receipts", files={"file": ("r4.jpg", make_readable_image(fmt="JPEG", seed=4), "image/jpeg")}).json()
+    r4 = client.post(
+        "/api/receipts",
+        files={"file": ("r4.jpg", make_readable_image(fmt="JPEG", seed=4), "image/jpeg")},
+    ).json()
     assert r4["duplicate_status"] == "skipped_missing_fields"
     assert r4["duplicate_skip_reason"] == "duplicate check skipped — address missing"
     assert r4["excluded_from_stats"] is False
 
     # Resolve r2 as keep_both -> clears duplicate flag and review quarantine
-    kept = client.post(f"/api/receipts/{r2['id']}/duplicate-resolution", json={"action": "keep_both"})
+    kept = client.post(
+        f"/api/receipts/{r2['id']}/duplicate-resolution", json={"action": "keep_both"}
+    )
     assert kept.status_code == 200
     assert kept.json()["duplicate_status"] == "resolved_not_duplicate"
     assert kept.json()["needs_review"] is False
@@ -85,7 +102,10 @@ def test_totals_mismatch_discounts_and_missing_total(app_factory) -> None:
             subtotal=4.00,
             tax=0.40,
             total=4.40,
-            line_items=[LineItem(name="MILK", price=5.00), LineItem(name="COUPON", price=-1.00)],
+            line_items=[
+                LineItem(name="MILK", price=5.00),
+                LineItem(name="COUPON", price=-1.00),
+            ],
         ),
         ReceiptExtraction(
             raw_text="WINCO\nMILK 5.00\nTOTAL 9.99",
@@ -113,20 +133,37 @@ def test_totals_mismatch_discounts_and_missing_total(app_factory) -> None:
 
     client, _, _ = app_factory(providers={"ocria-nano": StubProvider(handler=_next)})
 
-    ok = client.post("/api/receipts", files={"file": ("ok.jpg", make_readable_image(fmt="JPEG", seed=10), "image/jpeg")}).json()
+    ok = client.post(
+        "/api/receipts",
+        files={
+            "file": ("ok.jpg", make_readable_image(fmt="JPEG", seed=10), "image/jpeg")
+        },
+    ).json()
     assert ok["totals_mismatch"] is False
 
-    bad = client.post("/api/receipts", files={"file": ("bad.jpg", make_readable_image(fmt="JPEG", seed=11), "image/jpeg")}).json()
+    bad = client.post(
+        "/api/receipts",
+        files={
+            "file": ("bad.jpg", make_readable_image(fmt="JPEG", seed=11), "image/jpeg")
+        },
+    ).json()
     assert bad["totals_mismatch"] is True
     assert bad["needs_review"] is True
     assert bad["excluded_from_stats"] is True
 
-    missing_tot = client.post("/api/receipts", files={"file": ("mt.jpg", make_readable_image(fmt="JPEG", seed=12), "image/jpeg")}).json()
+    missing_tot = client.post(
+        "/api/receipts",
+        files={
+            "file": ("mt.jpg", make_readable_image(fmt="JPEG", seed=12), "image/jpeg")
+        },
+    ).json()
     assert missing_tot["totals_mismatch"] is True
     assert missing_tot["totals_mismatch_reason"] == "Missing final receipt total"
 
 
-def test_sticky_manual_edits_survive_reprocess_and_three_receipt_alias_promotion(app_factory) -> None:
+def test_sticky_manual_edits_survive_reprocess_and_three_receipt_alias_promotion(
+    app_factory,
+) -> None:
     ext = ReceiptExtraction(
         raw_text="SAFEWAY\n100 Main St\n2026-03-14\nXZ99 ITEM 5.00\nTOTAL 5.00",
         merchant="Safeway",
@@ -139,7 +176,16 @@ def test_sticky_manual_edits_survive_reprocess_and_three_receipt_alias_promotion
 
     ids: list[int] = []
     for seed in (21, 22, 23):
-        rec = client.post("/api/receipts", files={"file": (f"s{seed}.jpg", make_readable_image(fmt="JPEG", seed=seed), "image/jpeg")}).json()
+        rec = client.post(
+            "/api/receipts",
+            files={
+                "file": (
+                    f"s{seed}.jpg",
+                    make_readable_image(fmt="JPEG", seed=seed),
+                    "image/jpeg",
+                )
+            },
+        ).json()
         ids.append(rec["id"])
         item_id = rec["line_items"][0]["id"]
         patched = client.patch(
@@ -203,7 +249,12 @@ def test_backlog_quarantine_approve_and_missing_image_reattach(app_factory) -> N
     )
     client, _, _ = app_factory(providers={"ocria-nano": StubProvider(result=ext)})
 
-    rec = client.post("/api/receipts", files={"file": ("low.jpg", make_readable_image(fmt="JPEG", seed=41), "image/jpeg")}).json()
+    rec = client.post(
+        "/api/receipts",
+        files={
+            "file": ("low.jpg", make_readable_image(fmt="JPEG", seed=41), "image/jpeg")
+        },
+    ).json()
     assert rec["needs_review"] is True
     assert rec["excluded_from_stats"] is True
     assert rec["review_reason"] == "low_confidence"
@@ -217,7 +268,8 @@ def test_backlog_quarantine_approve_and_missing_image_reattach(app_factory) -> N
     assert approved.json()["needs_review"] is False
     assert approved.json()["excluded_from_stats"] is False
 
-    # Delete stored image from FileStore -> check-images & GET /image flag missing_image=True
+    # Delete stored image from FileStore -> check-images & GET /image flag
+    # missing_image=True
     file_store = client.app.state.container.file_store
     file_store.delete(rec["image_path"])
 
@@ -250,7 +302,13 @@ def test_backlog_quarantine_approve_and_missing_image_reattach(app_factory) -> N
     # Re-attach a new file -> clears missing_image and re-runs full pipeline
     reattached = client.post(
         f"/api/receipts/{rec['id']}/reattach",
-        files={"file": ("restored.jpg", make_readable_image(fmt="JPEG", seed=42), "image/jpeg")},
+        files={
+            "file": (
+                "restored.jpg",
+                make_readable_image(fmt="JPEG", seed=42),
+                "image/jpeg",
+            )
+        },
     )
     assert reattached.status_code == 200
     assert reattached.json()["missing_image"] is False

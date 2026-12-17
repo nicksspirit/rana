@@ -81,7 +81,11 @@ def test_build_highlight_boxes_strips_word_split_pii_and_classifies_lines() -> N
         tax=0.0,
         total=9.99,
         raw_text="",
-        line_items=[LineItem(name="TRADER JOE'S SALSA", price=9.99, raw_line="TRADER JOE'S SALSA 9.99")],
+        line_items=[
+            LineItem(
+                name="TRADER JOE'S SALSA", price=9.99, raw_line="TRADER JOE'S SALSA 9.99"
+            )
+        ],
         created_at="2025-01-01T00:00:00Z",
         updated_at="2025-01-01T00:00:00Z",
     )
@@ -145,7 +149,9 @@ def test_cropped_file_falls_back_to_readable_original(app_factory) -> None:
         line_items=[LineItem(name="MILK", price=3.99)],
     )
     client, _, _ = app_factory(
-        providers={"ocria-nano": StubProvider(name="ocria-nano", kind="local", result=good_ext)},
+        providers={
+            "ocria-nano": StubProvider(name="ocria-nano", kind="local", result=good_ext)
+        },
         default_provider="ocria-nano",
     )
     good_png = make_readable_image(fmt="PNG")
@@ -167,7 +173,9 @@ def test_cropped_file_falls_back_to_readable_original(app_factory) -> None:
 
 def test_merge_chunk_extractions_failed_plus_empty_is_unreadable() -> None:
     chunks = [
-        ChunkRecord(chunk_index=0, y_start=0, y_end=800, status="failed", error="timeout"),
+        ChunkRecord(
+            chunk_index=0, y_start=0, y_end=800, status="failed", error="timeout"
+        ),
         ChunkRecord(chunk_index=1, y_start=700, y_end=1500, status="ok", raw_text="---"),
     ]
     surviving = [(1, ReceiptExtraction(raw_text="---", line_items=[]))]
@@ -196,7 +204,9 @@ def test_failed_cloud_reprocess_preserves_existing_cloud_items(app_factory) -> N
     client, _, _ = app_factory(
         providers={
             "ocria-nano": StubProvider(name="ocria-nano", kind="local", result=local_ext),
-            "mistral-ocr": StubProvider(name="mistral-ocr", kind="cloud", result=cloud_ext),
+            "mistral-ocr": StubProvider(
+                name="mistral-ocr", kind="cloud", result=cloud_ext
+            ),
             "ollama-cloud": StubProvider(
                 name="ollama-cloud",
                 kind="cloud",
@@ -250,7 +260,9 @@ def test_build_highlight_boxes_vertical_rotated_lines() -> None:
         tax=0.0,
         total=8.68,
         raw_text="",
-        line_items=[LineItem(name="CEREBELLY BABY", price=4.39, raw_line="CEREBELLY BABY 4.39")],
+        line_items=[
+            LineItem(name="CEREBELLY BABY", price=4.39, raw_line="CEREBELLY BABY 4.39")
+        ],
         created_at="2026-12-15T16:24:00Z",
         updated_at="2026-12-15T16:24:00Z",
     )
@@ -324,7 +336,9 @@ def test_extract_merchant_costco_wholesale_chick_fil_a_and_generic_wholesale() -
     costco = parse_receipt_text("WHOLESALE\nBOB Count 1\nKS SPIN RAV 12.99\nTOTAL 12.99")
     assert costco.merchant == "COSTCO"
 
-    chick_fil_a = parse_receipt_text("Welcome to Chick-i X05\nForgot-10 Sean Chick-f1l A app\nTOTAL 8.49")
+    chick_fil_a = parse_receipt_text(
+        "Welcome to Chick-i X05\nForgot-10 Sean Chick-f1l A app\nTOTAL 8.49"
+    )
     assert chick_fil_a.merchant == "CHICK-FIL-A"
 
     generic = parse_receipt_text("ACME WHOLESALE FOODS\nMILK 3.99\nTOTAL 3.99")
@@ -351,8 +365,15 @@ def test_extract_merchant_costco_wholesale_chick_fil_a_and_generic_wholesale() -
         ("Tota Savngs", "Tota Savngs 3.50", True, "skip"),
     ],
 )
-def test_classify_priced_line_live_ocr_typos(dist_fn, label: str, raw_line: str, after_subtotal: bool, expected: str) -> None:
-    assert classify_priced_line(label, raw_line, after_subtotal=after_subtotal, dist_fn=dist_fn) == expected
+def test_classify_priced_line_live_ocr_typos(
+    dist_fn, label: str, raw_line: str, after_subtotal: bool, expected: str
+) -> None:
+    assert (
+        classify_priced_line(
+            label, raw_line, after_subtotal=after_subtotal, dist_fn=dist_fn
+        )
+        == expected
+    )
 
 
 @pytest.mark.parametrize("dist_fn", [osa_distance, _stdlib_osa_distance])
@@ -386,8 +407,15 @@ def test_classify_priced_line_live_ocr_typos(dist_fn, label: str, raw_line: str,
         ("TOTAL CEREAL", "TOTAL CEREAL 5.49", False, "skip"),
     ],
 )
-def test_classify_priced_line_lookalike_negatives(dist_fn, label: str, raw_line: str, after_subtotal: bool, expected: str) -> None:
-    assert classify_priced_line(label, raw_line, after_subtotal=after_subtotal, dist_fn=dist_fn) == expected
+def test_classify_priced_line_lookalike_negatives(
+    dist_fn, label: str, raw_line: str, after_subtotal: bool, expected: str
+) -> None:
+    assert (
+        classify_priced_line(
+            label, raw_line, after_subtotal=after_subtotal, dist_fn=dist_fn
+        )
+        == expected
+    )
 
 
 def test_parse_receipt_text_end_to_end_chick_fil_a() -> None:
@@ -407,7 +435,11 @@ def test_parse_receipt_text_end_to_end_chick_fil_a() -> None:
     assert ext.subtotal == 21.92
     assert ext.tax == 0.0
     assert ext.total == 21.92
-    assert [i.name for i in ext.line_items] == ["SPICY DELUXE", "WAFFLE FRIES", "LEMONADE"]
+    assert [i.name for i in ext.line_items] == [
+        "SPICY DELUXE",
+        "WAFFLE FRIES",
+        "LEMONADE",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -426,7 +458,9 @@ def test_extract_merchant_preserves_local_stores_verbatim(header: str) -> None:
     assert _extract_merchant([header, "ITEM 1.00", "TOTAL 1.00"]) == header
 
 
-def test_extract_merchant_prefers_multi_word_line_above_address_over_logo_fragment() -> None:
+def test_extract_merchant_prefers_multi_word_line_above_address_over_logo_fragment() -> (
+    None
+):
     lines = [
         "little",
         "bic",
@@ -439,7 +473,9 @@ def test_extract_merchant_prefers_multi_word_line_above_address_over_logo_fragme
     assert _extract_merchant(lines) == "little big burger"
 
 
-def test_extract_merchant_keeps_multi_word_top_header_with_non_latin_above_address() -> None:
+def test_extract_merchant_keeps_multi_word_top_header_with_non_latin_above_address() -> (
+    None
+):
     lines = [
         "CAM Asia Supermarket",
         "克城华欣超市",
@@ -454,7 +490,9 @@ def test_extract_merchant_ignores_store_number_line_above_address() -> None:
     assert _extract_merchant(lines) == "BOBA"
 
 
-def test_parse_receipt_text_ace_hardware_address_anchored_and_inline_subtotal_tax() -> None:
+def test_parse_receipt_text_ace_hardware_address_anchored_and_inline_subtotal_tax() -> (
+    None
+):
     text = "\n".join(
         [
             "OE Progress",
@@ -587,14 +625,30 @@ def test_parse_json_reply_and_strict_schema_for_mistral() -> None:
     assert schema["additionalProperties"] is False
 
 
-def test_parse_settings_defaults_and_blank_env_strings(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_parse_settings_defaults_and_blank_env_strings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     names = (
-        "RANA_DB_PATH", "RANA_IMAGE_DIR", "RANA_BATCH_ROOT_DIR", "RANA_STORAGE_BACKEND",
-        "RANA_S3_BUCKET", "RANA_S3_PREFIX", "RANA_S3_ENDPOINT_URL", "RANA_S3_REGION",
-        "RANA_PROVIDER", "RANA_ENRICHMENT_ENABLED", "RANA_PROVIDER_TIMEOUT_S",
-        "RANA_LONG_RECEIPT_PX", "RANA_LONG_RECEIPT_RATIO", "RANA_CHUNK_TARGET_HEIGHT_PX",
-        "RANA_CHUNK_OVERLAP_PX", "OLLAMA_CLOUD_MODEL", "MISTRAL_OCR_MODEL",
-        "RANA_GEMINI_MODEL", "RANA_CLAUDE_MODEL", "RANA_PYDANTIC_AI_MODEL",
+        "RANA_DB_PATH",
+        "RANA_IMAGE_DIR",
+        "RANA_BATCH_ROOT_DIR",
+        "RANA_STORAGE_BACKEND",
+        "RANA_S3_BUCKET",
+        "RANA_S3_PREFIX",
+        "RANA_S3_ENDPOINT_URL",
+        "RANA_S3_REGION",
+        "RANA_PROVIDER",
+        "RANA_ENRICHMENT_ENABLED",
+        "RANA_PROVIDER_TIMEOUT_S",
+        "RANA_LONG_RECEIPT_PX",
+        "RANA_LONG_RECEIPT_RATIO",
+        "RANA_CHUNK_TARGET_HEIGHT_PX",
+        "RANA_CHUNK_OVERLAP_PX",
+        "OLLAMA_CLOUD_MODEL",
+        "MISTRAL_OCR_MODEL",
+        "RANA_GEMINI_MODEL",
+        "RANA_CLAUDE_MODEL",
+        "RANA_PYDANTIC_AI_MODEL",
     )
     for name in names:
         monkeypatch.delenv(name, raising=False)
@@ -716,11 +770,66 @@ def test_plan_provider_route_all_cases(
     ("metrics", "expected_ok", "expected_substr"),
     [
         (ImageQualityMetrics(width=79, height=200), False, "too small"),
-        (ImageQualityMetrics(width=400, height=600, mean_luma=20.0, std_luma=30.0, edge_mean=10.0, edge_std=30.0), False, "too dark"),
-        (ImageQualityMetrics(width=400, height=600, mean_luma=120.0, std_luma=8.0, edge_mean=10.0, edge_std=30.0), False, "blank or lacks contrast"),
-        (ImageQualityMetrics(width=400, height=600, mean_luma=252.0, std_luma=12.0, edge_mean=10.0, edge_std=30.0), False, "overexposed"),
-        (ImageQualityMetrics(width=400, height=600, mean_luma=180.0, std_luma=40.0, edge_mean=4.0, edge_std=20.0), False, "too blurry"),
-        (ImageQualityMetrics(width=400, height=600, mean_luma=180.0, std_luma=40.0, edge_mean=12.0, edge_std=35.0), True, None),
+        (
+            ImageQualityMetrics(
+                width=400,
+                height=600,
+                mean_luma=20.0,
+                std_luma=30.0,
+                edge_mean=10.0,
+                edge_std=30.0,
+            ),
+            False,
+            "too dark",
+        ),
+        (
+            ImageQualityMetrics(
+                width=400,
+                height=600,
+                mean_luma=120.0,
+                std_luma=8.0,
+                edge_mean=10.0,
+                edge_std=30.0,
+            ),
+            False,
+            "blank or lacks contrast",
+        ),
+        (
+            ImageQualityMetrics(
+                width=400,
+                height=600,
+                mean_luma=252.0,
+                std_luma=12.0,
+                edge_mean=10.0,
+                edge_std=30.0,
+            ),
+            False,
+            "overexposed",
+        ),
+        (
+            ImageQualityMetrics(
+                width=400,
+                height=600,
+                mean_luma=180.0,
+                std_luma=40.0,
+                edge_mean=4.0,
+                edge_std=20.0,
+            ),
+            False,
+            "too blurry",
+        ),
+        (
+            ImageQualityMetrics(
+                width=400,
+                height=600,
+                mean_luma=180.0,
+                std_luma=40.0,
+                edge_mean=12.0,
+                edge_std=35.0,
+            ),
+            True,
+            None,
+        ),
     ],
 )
 def test_evaluate_image_metrics_all_thresholds(
@@ -738,7 +847,10 @@ def test_evaluate_image_metrics_all_thresholds(
 
 def test_assess_extraction_readability() -> None:
     ok_ext = ReceiptExtraction(merchant="TRADER JOE'S", total=9.99)
-    assert assess_extraction_readability(ok_ext, "TRADER JOE'S TOTAL 9.99") == (True, None)
+    assert assess_extraction_readability(ok_ext, "TRADER JOE'S TOTAL 9.99") == (
+        True,
+        None,
+    )
     assert assess_extraction_readability(ok_ext, "hi") == (
         False,
         "OCR extracted too little readable text.",
@@ -755,17 +867,28 @@ def test_plan_chunk_ranges_overlap_sliver_and_stall_clamp() -> None:
     assert plan_chunk_ranges(600, 1200) == ((0, 1200),)
 
     # Overlap math with exact cursor splits
-    ranges = plan_chunk_ranges(600, 2300, find_split=lambda y: y, target_height=950, overlap=140)
+    ranges = plan_chunk_ranges(
+        600, 2300, find_split=lambda y: y, target_height=950, overlap=140
+    )
     assert ranges == ((0, 1020), (880, 1970), (1830, 2300))
 
-    # Sliver-tail suppression: height=1200 with height_threshold=1000, aspect=1.5, target=950 -> tail < 950//3
+    # Sliver-tail suppression: height=1200 with height_threshold=1000, aspect=1.5,
+    # target=950 -> tail < 950//3
     sliver_ranges = plan_chunk_ranges(
-        600, 1200, find_split=lambda y: y, height_threshold=1000, aspect_threshold=1.5, target_height=950, overlap=140
+        600,
+        1200,
+        find_split=lambda y: y,
+        height_threshold=1000,
+        aspect_threshold=1.5,
+        target_height=950,
+        overlap=140,
     )
     assert sliver_ranges == ((0, 1200),)
 
     # Stalled find_split (always returns 10) clamps to cursor
-    stalled = plan_chunk_ranges(600, 2300, find_split=lambda _y: 10, target_height=950, overlap=140)
+    stalled = plan_chunk_ranges(
+        600, 2300, find_split=lambda _y: 10, target_height=950, overlap=140
+    )
     assert stalled == ((0, 1020), (880, 1970), (1830, 2300))
 
 
@@ -805,7 +928,8 @@ def test_resolve_enrichment_result_preserves_ok_local_on_cloud_fallback() -> Non
         extraction=ReceiptExtraction(readable=False),
     )
     # Preserves existing when existing.provider ("ocria-nano") != fallback? Wait:
-    # When existing.provider == "gemini" (or different from processed.provider), it preserves.
+    # When existing.provider == "gemini" (or different from processed.provider), it
+    # preserves.
     existing_cloud = existing.model_copy(update={"provider": "claude"})
     preserved = resolve_enrichment_result(existing_cloud, fallback_processed)
     assert preserved.status == "ok"
@@ -844,10 +968,22 @@ def test_merge_chunk_extractions_and_summarize_chunk_counts() -> None:
         line_items=[LineItem(name="BREAD", price=2.50, chunk_index=1)],
     )
     rec0 = ChunkRecord(
-        chunk_index=0, y_start=0, y_end=950, status="ok", raw_text=ext0.raw_text, item_count=1, extracted_total=3.50
+        chunk_index=0,
+        y_start=0,
+        y_end=950,
+        status="ok",
+        raw_text=ext0.raw_text,
+        item_count=1,
+        extracted_total=3.50,
     )
     rec1 = ChunkRecord(
-        chunk_index=1, y_start=880, y_end=1800, status="ok", raw_text=ext1.raw_text, item_count=1, extracted_total=6.50
+        chunk_index=1,
+        y_start=880,
+        y_end=1800,
+        status="ok",
+        raw_text=ext1.raw_text,
+        item_count=1,
+        extracted_total=6.50,
     )
     status, reason, merged = merge_chunk_extractions([rec0, rec1], [(0, ext0), (1, ext1)])
     assert status == "ok"
@@ -863,7 +999,9 @@ def test_merge_chunk_extractions_and_summarize_chunk_counts() -> None:
     failed_rec1 = ChunkRecord(
         chunk_index=1, y_start=880, y_end=1800, status="failed", error="timeout"
     )
-    partial_status, partial_reason, partial_ext = merge_chunk_extractions([rec0, failed_rec1], [(0, ext0)])
+    partial_status, partial_reason, partial_ext = merge_chunk_extractions(
+        [rec0, failed_rec1], [(0, ext0)]
+    )
     assert partial_status == "partial"
     assert partial_reason is None
     assert partial_ext.total is None
@@ -906,15 +1044,32 @@ def test_batch_pure_helpers_and_validate_media_bytes() -> None:
         created_at="2026-01-01T00:00:00Z",
         updated_at="2026-01-01T00:00:00Z",
     )
-    assert classify_batch_outcome(base, created=False) == ("duplicate", "Duplicate of receipt #1")
+    assert classify_batch_outcome(base, created=False) == (
+        "duplicate",
+        "Duplicate of receipt #1",
+    )
     assert classify_batch_outcome(base, created=True) == ("completed", None)
-    non_receipt = base.model_copy(update={"status": "unreadable", "unreadable_reason": NON_RECEIPT_REASON})
-    assert classify_batch_outcome(non_receipt, created=True) == ("skipped", NON_RECEIPT_REASON)
-    blurry = base.model_copy(update={"status": "unreadable", "unreadable_reason": "Image is too blurry"})
-    assert classify_batch_outcome(blurry, created=True) == ("unreadable", "Image is too blurry")
+    non_receipt = base.model_copy(
+        update={"status": "unreadable", "unreadable_reason": NON_RECEIPT_REASON}
+    )
+    assert classify_batch_outcome(non_receipt, created=True) == (
+        "skipped",
+        NON_RECEIPT_REASON,
+    )
+    blurry = base.model_copy(
+        update={"status": "unreadable", "unreadable_reason": "Image is too blurry"}
+    )
+    assert classify_batch_outcome(blurry, created=True) == (
+        "unreadable",
+        "Image is too blurry",
+    )
 
     # validate_media_bytes strips ; charset=... parameters
-    mime, ext = validate_media_bytes(b"%PDF-1.4\n%", filename="r.pdf", content_type="application/pdf; charset=binary")
+    mime, ext = validate_media_bytes(
+        b"%PDF-1.4\n%", filename="r.pdf", content_type="application/pdf; charset=binary"
+    )
     assert (mime, ext) == ("application/pdf", "pdf")
     with pytest.raises(UnsupportedMediaError):
-        validate_media_bytes(b"not a media file", filename="x.txt", content_type="text/plain")
+        validate_media_bytes(
+            b"not a media file", filename="x.txt", content_type="text/plain"
+        )

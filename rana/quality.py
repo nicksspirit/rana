@@ -36,18 +36,21 @@ def evaluate_image_metrics(m: ImageQualityMetrics) -> tuple[bool, str | None]:
 
 
 def assess_image_quality(image_bytes: bytes) -> tuple[bool, str | None]:
-    """Pure-Pillow pre-OCR image quality check (dimensions, brightness, contrast, blur)."""
+    """Pure-Pillow pre-OCR image quality check (size, brightness, contrast, blur)."""
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
             width, height = img.size
             if width < 80 or height < 80:
-                return evaluate_image_metrics(ImageQualityMetrics(width=width, height=height))
+                return evaluate_image_metrics(
+                    ImageQualityMetrics(width=width, height=height)
+                )
             gray = img.convert("L")
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         return False, f"Could not decode image: {exc}"
 
     stat = ImageStat.Stat(gray)
-    # Normalize blur sampling to a fixed max dimension so scans and 12MP photos share scale.
+    # Normalize blur sampling to a fixed max dimension so scans and 12MP photos share
+    # scale.
     sample = gray.copy()
     sample.thumbnail((600, 600), Image.Resampling.BILINEAR)
     edge_stat = ImageStat.Stat(sample.filter(ImageFilter.FIND_EDGES))

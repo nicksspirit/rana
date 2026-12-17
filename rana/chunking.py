@@ -87,7 +87,11 @@ def plan_chunk_ranges(
     ranges: list[tuple[int, int]] = []
     for idx in range(len(splits) - 1):
         y_start = 0 if idx == 0 else max(0, splits[idx] - overlap // 2)
-        y_end = height if idx == len(splits) - 2 else min(height, splits[idx + 1] + overlap // 2)
+        y_end = (
+            height
+            if idx == len(splits) - 2
+            else min(height, splits[idx + 1] + overlap // 2)
+        )
         ranges.append((y_start, y_end))
     return tuple(ranges)
 
@@ -139,8 +143,13 @@ def slice_receipt_image(
                 for idx, (y_start, y_end) in enumerate(ranges)
             ]
     except Exception:
-        # Fallback cleanly to a single full-image chunk so the pipeline never loses the receipt.
-        return [ImageChunk(index=0, y_start=0, y_end=0, image_bytes=image_bytes, mime_type=mime_type)]
+        # Fallback cleanly to a single full-image chunk so the pipeline never loses the
+        # receipt.
+        return [
+            ImageChunk(
+                index=0, y_start=0, y_end=0, image_bytes=image_bytes, mime_type=mime_type
+            )
+        ]
 
 
 def _item_sig(item: LineItem) -> tuple[str, float | None]:
@@ -150,7 +159,9 @@ def _item_sig(item: LineItem) -> tuple[str, float | None]:
     return norm_name, price
 
 
-def dedupe_chunk_items(items_by_chunk: list[tuple[int, list[LineItem]]]) -> list[LineItem]:
+def dedupe_chunk_items(
+    items_by_chunk: list[tuple[int, list[LineItem]]],
+) -> list[LineItem]:
     """Deduplicate overlapping items at the boundary between adjacent chunks."""
     merged: list[LineItem] = []
     prev_tail_sigs: set[tuple[str, float | None]] = set()
@@ -162,8 +173,10 @@ def dedupe_chunk_items(items_by_chunk: list[tuple[int, list[LineItem]]]) -> list
             prev_chunk_idx = chunk_idx
             continue
 
-        # Only match against the head of an immediately adjacent chunk (up to first 6 items)
-        # so genuine repeated items later in the same chunk or across failed gaps are preserved.
+        # Only match against the head of an immediately adjacent chunk (up to first 6
+        # items)
+        # so genuine repeated items later in the same chunk or across failed gaps are
+        # preserved.
         head_limit = min(6, len(chunk_items))
         is_adjacent = prev_chunk_idx is not None and chunk_idx == prev_chunk_idx + 1
         remaining_prev = set(prev_tail_sigs) if is_adjacent else set()

@@ -27,8 +27,12 @@ def test_idempotent_resubmission_via_api(app_factory) -> None:
     payload = make_readable_image(fmt="JPEG", seed=11)
 
     # Act
-    first = client.post("/api/receipts", files={"file": ("cap.jpg", payload, "image/jpeg")})
-    second = client.post("/api/receipts", files={"file": ("cap.jpg", payload, "image/jpeg")})
+    first = client.post(
+        "/api/receipts", files={"file": ("cap.jpg", payload, "image/jpeg")}
+    )
+    second = client.post(
+        "/api/receipts", files={"file": ("cap.jpg", payload, "image/jpeg")}
+    )
 
     # Assert
     assert first.status_code == 201

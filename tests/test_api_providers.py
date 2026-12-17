@@ -22,7 +22,9 @@ def test_default_pipeline_executes_offline_with_ocria_nano(app_factory) -> None:
     raw_bytes = make_readable_image(fmt="PNG", seed=40)
 
     # Act
-    res = client.post("/api/receipts", files={"file": ("offline.png", raw_bytes, "image/png")})
+    res = client.post(
+        "/api/receipts", files={"file": ("offline.png", raw_bytes, "image/png")}
+    )
 
     # Assert
     assert res.status_code == 201
@@ -48,7 +50,14 @@ def test_get_providers_reports_all_registered_providers(tmp_path: Path) -> None:
     assert res.status_code == 200
     providers = res.json()["providers"]
     names = {p["name"] for p in providers}
-    assert {"ocria-nano", "ollama-cloud", "mistral-ocr", "gemini", "claude", "pydantic-ai"} <= names
+    assert {
+        "ocria-nano",
+        "ollama-cloud",
+        "mistral-ocr",
+        "gemini",
+        "claude",
+        "pydantic-ai",
+    } <= names
     local = next(p for p in providers if p["name"] == "ocria-nano")
     assert local["configured"] is True
     assert local["is_default"] is True
@@ -84,7 +93,9 @@ def test_unconfigured_cloud_provider_falls_back_to_ocria_nano(
     assert len(local_stub.calls) == 1
 
 
-def test_configured_cloud_provider_error_and_timeout_fall_back_to_ocria_nano(app_factory) -> None:
+def test_configured_cloud_provider_error_and_timeout_fall_back_to_ocria_nano(
+    app_factory,
+) -> None:
     # Arrange: connection error
     local_stub = StubProvider(name="ocria-nano", kind="local")
     err_cloud = StubProvider(
@@ -129,7 +140,9 @@ def test_configured_cloud_provider_error_and_timeout_fall_back_to_ocria_nano(app
     assert len(local_stub.calls) == 2
 
 
-def test_successful_pluggable_cloud_provider_updates_provider_on_receipt(app_factory) -> None:
+def test_successful_pluggable_cloud_provider_updates_provider_on_receipt(
+    app_factory,
+) -> None:
     # Arrange
     cloud_ext = ReceiptExtraction(
         raw_text="CLOUD MARKET\nESPRESSO 4.25\nTOTAL 4.25",
@@ -167,7 +180,7 @@ def test_successful_pluggable_cloud_provider_updates_provider_on_receipt(app_fac
     assert len(local_stub.calls) == 0
 
 
-def test_pydantic_ai_build_receipt_agent_retries_invalid_output_and_supports_test_model() -> None:
+def test_pydantic_ai_agent_retries_invalid_output_and_supports_test_model() -> None:
     # Arrange: FunctionModel returns negative total on turn 1, valid total on turn 2.
     turns = {"count": 0}
 
@@ -179,7 +192,11 @@ def test_pydantic_ai_build_receipt_agent_retries_invalid_output_and_supports_tes
                 parts=[
                     ToolCallPart(
                         tool_name=tool_name,
-                        args={"merchant": "ACME", "total": -5.0, "raw_text": "ACME TOTAL -5.00"},
+                        args={
+                            "merchant": "ACME",
+                            "total": -5.0,
+                            "raw_text": "ACME TOTAL -5.00",
+                        },
                     )
                 ]
             )
@@ -187,7 +204,11 @@ def test_pydantic_ai_build_receipt_agent_retries_invalid_output_and_supports_tes
             parts=[
                 ToolCallPart(
                     tool_name=tool_name,
-                    args={"merchant": "ACME", "total": 18.75, "raw_text": "ACME TOTAL 18.75"},
+                    args={
+                        "merchant": "ACME",
+                        "total": 18.75,
+                        "raw_text": "ACME TOTAL 18.75",
+                    },
                 )
             ]
         )

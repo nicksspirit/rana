@@ -35,7 +35,7 @@ def make_readable_image(
     *,
     seed: int = 0,
 ) -> bytes:
-    """Generate a high-contrast synthetic receipt image that passes assess_image_quality."""
+    """Generate a high-contrast synthetic receipt image for assess_image_quality."""
     img = Image.new("RGB", (width, height), (252, 252, 252))
     draw = ImageDraw.Draw(img)
     y = 24
@@ -47,7 +47,8 @@ def make_readable_image(
         draw.rectangle([width - 70, y, width - 24, y + 10], fill=(20, 20, 20))
         y += 32
         idx += 1
-    # Unique pixel marker per seed so callers can generate distinct SHA-256 bytes deterministically.
+    # Unique pixel marker per seed so callers can generate distinct SHA-256 bytes
+    # deterministically.
     draw.rectangle([4 + (seed % 10), 4, 12 + (seed % 10), 12], fill=(10, 10, 10))
     return _encode_image(img, fmt=fmt)
 
@@ -114,7 +115,9 @@ class StubProvider:
     detail: str = "stub provider"
     result: ReceiptExtraction | None = None
     handler: Callable[[bytes, str, float], ReceiptExtraction] | None = None
-    highlights_handler: Callable[[bytes], tuple[int, int, list[dict[str, Any]]]] | None = None
+    highlights_handler: (
+        Callable[[bytes], tuple[int, int, list[dict[str, Any]]]] | None
+    ) = None
     error: Exception | None = None
     delay_s: float = 0.0
     calls: list[dict[str, Any]] = field(default_factory=list)
@@ -122,8 +125,12 @@ class StubProvider:
     def status(self) -> tuple[bool, str]:
         return self.configured, self.detail
 
-    def extract(self, image_bytes: bytes, mime_type: str, *, timeout_s: float = 30.0) -> ReceiptExtraction:
-        self.calls.append({"size": len(image_bytes), "mime_type": mime_type, "timeout_s": timeout_s})
+    def extract(
+        self, image_bytes: bytes, mime_type: str, *, timeout_s: float = 30.0
+    ) -> ReceiptExtraction:
+        self.calls.append(
+            {"size": len(image_bytes), "mime_type": mime_type, "timeout_s": timeout_s}
+        )
         if self.delay_s > 0:
             time.sleep(self.delay_s)
         if self.error is not None:
@@ -134,7 +141,9 @@ class StubProvider:
             return self.result
         return default_extraction()
 
-    def extract_highlights(self, image_bytes: bytes) -> tuple[int, int, list[dict[str, Any]]]:
+    def extract_highlights(
+        self, image_bytes: bytes
+    ) -> tuple[int, int, list[dict[str, Any]]]:
         if self.highlights_handler is not None:
             return self.highlights_handler(image_bytes)
         with Image.open(io.BytesIO(image_bytes)) as img:

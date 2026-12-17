@@ -31,7 +31,9 @@ def test_unreadable_images_are_persisted_never_dropped(
     raw_bytes = builder(fmt="PNG")
 
     # Act
-    res = client.post("/api/receipts", files={"file": (f"{kind}.png", raw_bytes, "image/png")})
+    res = client.post(
+        "/api/receipts", files={"file": (f"{kind}.png", raw_bytes, "image/png")}
+    )
 
     # Assert
     assert res.status_code == 201
@@ -43,7 +45,10 @@ def test_unreadable_images_are_persisted_never_dropped(
     assert stored_path.read_bytes() == raw_bytes
 
     list_res = client.get("/api/receipts").json()
-    assert any(r["id"] == body["id"] and r["status"] == "unreadable" for r in list_res["receipts"])
+    assert any(
+        r["id"] == body["id"] and r["status"] == "unreadable"
+        for r in list_res["receipts"]
+    )
 
     detail_res = client.get(f"/api/receipts/{body['id']}").json()
     assert detail_res["status"] == "unreadable"
@@ -53,11 +58,15 @@ def test_unreadable_images_are_persisted_never_dropped(
 def test_empty_or_garbage_ocr_persists_as_unreadable(app_factory) -> None:
     # Arrange
     garbage = ReceiptExtraction(raw_text="... ---", readable=False)
-    client, settings, _ = app_factory(providers={"ocria-nano": StubProvider(result=garbage)})
+    client, settings, _ = app_factory(
+        providers={"ocria-nano": StubProvider(result=garbage)}
+    )
     raw_bytes = make_readable_image(fmt="PNG", seed=20)
 
     # Act
-    res = client.post("/api/receipts", files={"file": ("garbage.png", raw_bytes, "image/png")})
+    res = client.post(
+        "/api/receipts", files={"file": ("garbage.png", raw_bytes, "image/png")}
+    )
 
     # Assert
     assert res.status_code == 201
@@ -73,7 +82,9 @@ def test_retake_reprocesses_receipt_and_clears_unreadable_status(app_factory) ->
     bad_bytes = make_blank_image(fmt="PNG")
     good_bytes = make_readable_image(fmt="JPEG", seed=21)
 
-    initial = client.post("/api/receipts", files={"file": ("bad.png", bad_bytes, "image/png")}).json()
+    initial = client.post(
+        "/api/receipts", files={"file": ("bad.png", bad_bytes, "image/png")}
+    ).json()
     assert initial["status"] == "unreadable"
     rid = initial["id"]
 
@@ -103,7 +114,9 @@ def test_retake_error_cases_415_404_409(app_factory) -> None:
     img1 = make_blank_image(fmt="PNG")
     img2 = make_readable_image(fmt="PNG", seed=22)
 
-    r1 = client.post("/api/receipts", files={"file": ("r1.png", img1, "image/png")}).json()
+    r1 = client.post(
+        "/api/receipts", files={"file": ("r1.png", img1, "image/png")}
+    ).json()
     client.post("/api/receipts", files={"file": ("r2.png", img2, "image/png")})
 
     # Act & Assert: 415 on unsupported text file

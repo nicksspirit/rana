@@ -204,7 +204,12 @@ SEED_VARIANTS: tuple[SeedVariantSpec, ...] = (
         subcategory="Organic Milk",
         size_value=1.0,
         size_unit="gal",
-        aliases=("ORG MLK 1GAL", "ORG MILK 1GAL", "ORGANIC MILK 1GAL", "1-GALLON ORGANIC MILK"),
+        aliases=(
+            "ORG MLK 1GAL",
+            "ORG MILK 1GAL",
+            "ORGANIC MILK 1GAL",
+            "1-GALLON ORGANIC MILK",
+        ),
     ),
     SeedVariantSpec(
         canonical_name="half-gallon organic milk",
@@ -213,7 +218,12 @@ SEED_VARIANTS: tuple[SeedVariantSpec, ...] = (
         subcategory="Organic Milk",
         size_value=0.5,
         size_unit="gal",
-        aliases=("ORG MLK HGAL", "ORG MLK 1/2GAL", "ORG MILK 1/2GAL", "HALF-GALLON ORGANIC MILK"),
+        aliases=(
+            "ORG MLK HGAL",
+            "ORG MLK 1/2GAL",
+            "ORG MILK 1/2GAL",
+            "HALF-GALLON ORGANIC MILK",
+        ),
     ),
     SeedVariantSpec(
         canonical_name="1-gallon whole milk",
@@ -231,7 +241,12 @@ SEED_VARIANTS: tuple[SeedVariantSpec, ...] = (
         subcategory="Whole Milk",
         size_value=0.5,
         size_unit="gal",
-        aliases=("WHL MLK HGAL", "WHL MLK 1/2GAL", "WHOLE MILK 1/2GAL", "HALF-GALLON WHOLE MILK"),
+        aliases=(
+            "WHL MLK HGAL",
+            "WHL MLK 1/2GAL",
+            "WHOLE MILK 1/2GAL",
+            "HALF-GALLON WHOLE MILK",
+        ),
     ),
     SeedVariantSpec(
         canonical_name="green bell pepper",
@@ -327,7 +342,7 @@ def normalize_shorthand_key(text: str) -> str:
 def normalize_chain_name(merchant: str | None) -> str:
     if not merchant:
         return "unknown"
-    cleaned = re.sub(r"#\s*\d+", "", merchant)
+    cleaned = re.sub(r"(?:\bstore\s*)?#\s*\d+", "", merchant, flags=re.IGNORECASE)
     cleaned = re.sub(r"[^A-Za-z0-9&\s'-]", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned or "unknown"
@@ -393,7 +408,9 @@ def flatten_hierarchy(levels: Sequence[str | None]) -> tuple[str | None, str | N
             return cleaned[0], cleaned[-1]
 
 
-def parse_hierarchy_path(raw: str | Sequence[str | None] | None) -> tuple[str | None, str | None]:
+def parse_hierarchy_path(
+    raw: str | Sequence[str | None] | None,
+) -> tuple[str | None, str | None]:
     if raw is None:
         return None, None
     if isinstance(raw, str):
@@ -403,7 +420,11 @@ def parse_hierarchy_path(raw: str | Sequence[str | None] | None) -> tuple[str | 
 
 
 _SIZE_PATTERNS: tuple[tuple[re.Pattern[str], float | None, str], ...] = (
-    (re.compile(r"\b(?:half[-\s]?gal(?:lons?)?|hgal|1/2\s*gal(?:lons?)?)\b", re.I), 0.5, "gal"),
+    (
+        re.compile(r"\b(?:half[-\s]?gal(?:lons?)?|hgal|1/2\s*gal(?:lons?)?)\b", re.I),
+        0.5,
+        "gal",
+    ),
     (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?gal(?:lons?)?\b", re.I), None, "gal"),
     (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?(?:quarts?|qts?)\b", re.I), None, "qt"),
     (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?(?:pints?|pts?)\b", re.I), None, "pt"),
@@ -461,7 +482,7 @@ def cosine_similarity(u: Sequence[float], v: Sequence[float]) -> float:
 
 
 class LocalNgramEmbeddingProvider:
-    """Zero-dependency, pure-Python character 3-gram + word-token signed feature hasher."""
+    """Pure-Python character 3-gram + word-token signed feature hasher."""
 
     model_name: str = "local-ngram-256"
 
@@ -554,7 +575,8 @@ def normalize_line_item(
         candidates = [
             v
             for v in catalog
-            if v.item_type == "restaurant" and v.restaurant_scope_key == restaurant_scope_key
+            if v.item_type == "restaurant"
+            and v.restaurant_scope_key == restaurant_scope_key
         ]
     else:
         candidates = [
@@ -572,7 +594,10 @@ def normalize_line_item(
         if not _sizes_compatible((size_val, size_unit), cand):
             continue
         emb_sim = cosine_similarity(query_vec, cand.embedding) if cand.embedding else 0.0
-        fuzz_sim = fuzz.token_set_ratio(expanded_query, expand_shorthand(cand.canonical_name)) / 100.0
+        fuzz_sim = (
+            fuzz.token_set_ratio(expanded_query, expand_shorthand(cand.canonical_name))
+            / 100.0
+        )
         score = max(emb_sim, 0.55 * emb_sim + 0.45 * fuzz_sim)
         if score > best_score:
             best_score = score
@@ -587,8 +612,12 @@ def normalize_line_item(
             parent_category=best_variant.parent_category,
             subcategory=best_variant.subcategory,
             restaurant_scope_key=best_variant.restaurant_scope_key,
-            size_value=best_variant.size_value if best_variant.size_value is not None else size_val,
-            size_unit=best_variant.size_unit if best_variant.size_unit is not None else size_unit,
+            size_value=best_variant.size_value
+            if best_variant.size_value is not None
+            else size_val,
+            size_unit=best_variant.size_unit
+            if best_variant.size_unit is not None
+            else size_unit,
             confidence=round(min(1.0, best_score), 4),
             matched_via="embedding",
         )
