@@ -2,28 +2,42 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import io
 import json
 import re
+import tempfile
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from collections import Counter
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
+import httpx
+from fastapi.testclient import TestClient
 from PIL import Image
 
-from rana.config import load_settings
-from rana.parser import parse_receipt_text
-from rana.providers import ProviderRegistry
-from rana.schemas import ReceiptExtraction
+from rana.app import create_app
+from rana.config import LOCAL_PROVIDER_NAME, load_settings
+from rana.filestore import InMemoryFileStore
+from rana.schemas import ReceiptExtraction, ReceiptOut
+
+_MIME_BY_SUFFIX: dict[str, str] = {
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+}
 
 
 @dataclass(frozen=True)
 class BenchmarkLabel:
     filename: str
     condition: str = "clean_scan"
+    expected_raw_text: str | None = None
+    expected_line_items: tuple[str, ...] = ()
+    expected_normalized_names: tuple[str, ...] = ()
     expected_merchant: str | None = None
     expected_total: float | None = None
     expected_item_count: int | None = None
@@ -34,12 +48,16 @@ class ReceiptScore:
     filename: str
     condition: str
     readable: bool
-    merchant_correct: bool | None
-    total_correct: bool | None
+    raw_text_score: float | None
+    line_items_match_rate: float | None
     item_count_correct: bool | None
     item_count_error: int | None
+    total_correct: bool | None
+    normalized_names_match_rate: float | None
+    merchant_correct: bool | None
     latency_s: float
     status: str
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -47,13 +65,20 @@ class DimensionSummary:
     total_cases: int
     readable_count: int
     readability_rate: float
-    merchant_evaluated: int
-    merchant_accuracy: float | None
-    total_evaluated: int
-    total_accuracy: float | None
+    error_count: int
+    raw_text_evaluated: int
+    raw_text_score: float | None
+    line_items_evaluated: int
+    line_items_match_rate: float | None
     item_count_evaluated: int
     item_count_accuracy: float | None
     mean_item_count_error: float | None
+    total_evaluated: int
+    total_accuracy: float | None
+    normalized_names_evaluated: int
+    normalized_names_accuracy: float | None
+    merchant_evaluated: int
+    merchant_accuracy: float | None
     mean_latency_s: float
 
 
@@ -82,6 +107,50 @@ def _norm_text(value: str | None) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).strip()
 
 
+def _tokenize(value: str | None) -> list[str]:
+    return re.findall(r"[a-z0-9]+", (value or "").lower())
+
+
+def _token_f1(expected: str, actual: str) -> float:
+    exp_tokens = _tokenize(expected)
+    act_tokens = _tokenize(actual)
+    if not exp_tokens and not act_tokens:
+        return 1.0
+    if not exp_tokens or not act_tokens:
+        return 0.0
+    exp_counts = Counter(exp_tokens)
+    act_counts = Counter(act_tokens)
+    overlap = sum((exp_counts & act_counts).values())
+    if overlap == 0:
+        return 0.0
+    precision = overlap / len(act_tokens)
+    recall = overlap / len(exp_tokens)
+    return round(2.0 * precision * recall / (precision + recall), 4)
+
+
+def _match_name_list(expected: Sequence[str], actual: Sequence[str]) -> float:
+    if not expected:
+        return 1.0
+    norm_actual = [_norm_text(a) for a in actual if _norm_text(a)]
+    used: set[int] = set()
+    hits = 0
+    for exp_raw in expected:
+        exp = _norm_text(exp_raw)
+        if not exp:
+            continue
+        for idx, act in enumerate(norm_actual):
+            if idx in used:
+                continue
+            matched = exp == act or (
+                len(exp) >= 3 and len(act) >= 3 and (exp in act or act in exp)
+            )
+            if matched:
+                used.add(idx)
+                hits += 1
+                break
+    return round(hits / len(expected), 4)
+
+
 def _parse_optional_float(raw: str | None) -> float | None:
     if raw is None or not raw.strip():
         return None
@@ -95,10 +164,16 @@ def _parse_optional_int(raw: str | None) -> int | None:
     return int(float(raw.strip()))
 
 
+def _parse_delimited_list(raw: str | None) -> tuple[str, ...]:
+    if raw is None or not raw.strip():
+        return ()
+    return tuple(part.strip() for part in re.split(r"[|;]", raw) if part.strip())
+
+
 def load_benchmark_labels(labels_csv: Path) -> tuple[BenchmarkLabel, ...]:
-    """Load golden benchmark labels from any CSV file."""
+    """Load golden benchmark labels from any UTF-8 (with or without BOM) CSV file."""
     labels: list[BenchmarkLabel] = []
-    with labels_csv.open("r", encoding="utf-8", newline="") as handle:
+    with labels_csv.open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
         for row in reader:
             filename = (
@@ -107,6 +182,15 @@ def load_benchmark_labels(labels_csv: Path) -> tuple[BenchmarkLabel, ...]:
             if not filename:
                 continue
             condition = (row.get("condition") or "clean_scan").strip() or "clean_scan"
+            raw_text = (
+                row.get("expected_raw_text") or row.get("raw_text") or ""
+            ).strip() or None
+            line_items = _parse_delimited_list(
+                row.get("expected_line_items") or row.get("line_items")
+            )
+            normalized_names = _parse_delimited_list(
+                row.get("expected_normalized_names") or row.get("normalized_names")
+            )
             merchant = (
                 row.get("expected_merchant") or row.get("merchant") or ""
             ).strip() or None
@@ -118,6 +202,9 @@ def load_benchmark_labels(labels_csv: Path) -> tuple[BenchmarkLabel, ...]:
                 BenchmarkLabel(
                     filename=filename,
                     condition=condition,
+                    expected_raw_text=raw_text,
+                    expected_line_items=line_items,
+                    expected_normalized_names=normalized_names,
                     expected_merchant=merchant,
                     expected_total=total,
                     expected_item_count=item_count,
@@ -128,24 +215,54 @@ def load_benchmark_labels(labels_csv: Path) -> tuple[BenchmarkLabel, ...]:
 
 def score_receipt_extraction(
     label: BenchmarkLabel,
-    extraction: ReceiptExtraction | None,
+    extraction: ReceiptExtraction | ReceiptOut | None,
     *,
     latency_s: float,
     status: str,
+    error: str | None = None,
 ) -> ReceiptScore:
-    """Score a receipt extraction across readability, merchant, total, and items."""
-    readable = status != "unreadable" and extraction is not None
+    """Score a receipt across raw_text, line_items, totals, and normalized_names."""
+    readable = status == "ok" and extraction is not None
 
-    merchant_correct: bool | None = None
-    if label.expected_merchant is not None:
-        exp_m = _norm_text(label.expected_merchant)
-        act_m = _norm_text(extraction.merchant if extraction else None)
-        merchant_correct = bool(
-            readable
-            and exp_m
-            and act_m
-            and (exp_m == act_m or exp_m in act_m or act_m in exp_m)
+    if label.expected_raw_text is not None:
+        raw_text_score: float | None = (
+            _token_f1(label.expected_raw_text, extraction.raw_text)
+            if readable and extraction is not None
+            else 0.0
         )
+    else:
+        raw_text_score = (
+            1.0
+            if (readable and extraction is not None and bool(extraction.raw_text.strip()))
+            else 0.0
+        )
+
+    line_items_match_rate: float | None = None
+    if label.expected_line_items:
+        line_items_match_rate = (
+            _match_name_list(
+                label.expected_line_items,
+                [item.name for item in extraction.line_items],
+            )
+            if readable and extraction is not None
+            else 0.0
+        )
+
+    expected_count = (
+        label.expected_item_count
+        if label.expected_item_count is not None
+        else (len(label.expected_line_items) if label.expected_line_items else None)
+    )
+    item_count_correct: bool | None = None
+    item_count_error: int | None = None
+    if expected_count is not None:
+        if readable and extraction is not None:
+            actual_count = len(extraction.line_items)
+            item_count_error = abs(actual_count - expected_count)
+            item_count_correct = item_count_error == 0
+        else:
+            item_count_error = expected_count
+            item_count_correct = False
 
     total_correct: bool | None = None
     if label.expected_total is not None:
@@ -156,39 +273,83 @@ def score_receipt_extraction(
             and abs(float(extraction.total) - label.expected_total) <= 0.01
         )
 
-    item_count_correct: bool | None = None
-    item_count_error: int | None = None
-    if label.expected_item_count is not None:
-        if readable and extraction is not None:
-            actual_count = len(extraction.line_items)
-            item_count_error = abs(actual_count - label.expected_item_count)
-            item_count_correct = item_count_error == 0
-        else:
-            item_count_error = label.expected_item_count
-            item_count_correct = False
+    normalized_names_match_rate: float | None = None
+    if label.expected_normalized_names:
+        normalized_names_match_rate = (
+            _match_name_list(
+                label.expected_normalized_names,
+                [
+                    item.canonical_name
+                    for item in extraction.line_items
+                    if item.canonical_name
+                ],
+            )
+            if readable and extraction is not None
+            else 0.0
+        )
+
+    merchant_correct: bool | None = None
+    if label.expected_merchant is not None:
+        exp_m = _norm_text(label.expected_merchant)
+        act_m = _norm_text(extraction.merchant if extraction else None)
+        merchant_correct = bool(
+            readable
+            and exp_m
+            and act_m
+            and (
+                exp_m == act_m or (len(act_m) >= 3 and (exp_m in act_m or act_m in exp_m))
+            )
+        )
 
     return ReceiptScore(
         filename=label.filename,
         condition=label.condition,
         readable=readable,
-        merchant_correct=merchant_correct,
-        total_correct=total_correct,
+        raw_text_score=raw_text_score,
+        line_items_match_rate=line_items_match_rate,
         item_count_correct=item_count_correct,
         item_count_error=item_count_error,
+        total_correct=total_correct,
+        normalized_names_match_rate=normalized_names_match_rate,
+        merchant_correct=merchant_correct,
         latency_s=round(float(latency_s), 4),
         status=status,
+        error=error,
     )
+
+
+def _mean_optional(values: Sequence[float | None]) -> tuple[int, float | None]:
+    present = [v for v in values if v is not None]
+    if not present:
+        return 0, None
+    return len(present), round(sum(present) / len(present), 4)
+
+
+def _rate_optional(values: Sequence[bool | None]) -> tuple[int, float | None]:
+    present = [v for v in values if v is not None]
+    if not present:
+        return 0, None
+    return len(present), round(sum(1 for v in present if v) / len(present), 4)
 
 
 def _summarize_scores(scores: Sequence[ReceiptScore]) -> DimensionSummary:
     total_cases = len(scores)
     readable_count = sum(1 for s in scores if s.readable)
+    error_count = sum(1 for s in scores if s.status == "error")
     readability_rate = round(readable_count / total_cases, 4) if total_cases else 0.0
 
-    m_eval = [s.merchant_correct for s in scores if s.merchant_correct is not None]
-    t_eval = [s.total_correct for s in scores if s.total_correct is not None]
-    i_eval = [s.item_count_correct for s in scores if s.item_count_correct is not None]
-    i_errs = [s.item_count_error for s in scores if s.item_count_error is not None]
+    raw_eval, raw_score = _mean_optional([s.raw_text_score for s in scores])
+    li_eval, li_rate = _mean_optional([s.line_items_match_rate for s in scores])
+    ic_eval, ic_acc = _rate_optional([s.item_count_correct for s in scores])
+    _, mean_ic_err = _mean_optional(
+        [
+            float(s.item_count_error) if s.item_count_error is not None else None
+            for s in scores
+        ]
+    )
+    t_eval, t_acc = _rate_optional([s.total_correct for s in scores])
+    nn_eval, nn_acc = _mean_optional([s.normalized_names_match_rate for s in scores])
+    m_eval, m_acc = _rate_optional([s.merchant_correct for s in scores])
 
     mean_latency = (
         round(sum(s.latency_s for s in scores) / total_cases, 4) if total_cases else 0.0
@@ -197,19 +358,20 @@ def _summarize_scores(scores: Sequence[ReceiptScore]) -> DimensionSummary:
         total_cases=total_cases,
         readable_count=readable_count,
         readability_rate=readability_rate,
-        merchant_evaluated=len(m_eval),
-        merchant_accuracy=(
-            round(sum(1 for v in m_eval if v) / len(m_eval), 4) if m_eval else None
-        ),
-        total_evaluated=len(t_eval),
-        total_accuracy=(
-            round(sum(1 for v in t_eval if v) / len(t_eval), 4) if t_eval else None
-        ),
-        item_count_evaluated=len(i_eval),
-        item_count_accuracy=(
-            round(sum(1 for v in i_eval if v) / len(i_eval), 4) if i_eval else None
-        ),
-        mean_item_count_error=(round(sum(i_errs) / len(i_errs), 4) if i_errs else None),
+        error_count=error_count,
+        raw_text_evaluated=raw_eval,
+        raw_text_score=raw_score,
+        line_items_evaluated=li_eval,
+        line_items_match_rate=li_rate,
+        item_count_evaluated=ic_eval,
+        item_count_accuracy=ic_acc,
+        mean_item_count_error=mean_ic_err,
+        total_evaluated=t_eval,
+        total_accuracy=t_acc,
+        normalized_names_evaluated=nn_eval,
+        normalized_names_accuracy=nn_acc,
+        merchant_evaluated=m_eval,
+        merchant_accuracy=m_acc,
         mean_latency_s=mean_latency,
     )
 
@@ -239,36 +401,98 @@ def aggregate_benchmark_report(
     )
 
 
+@contextmanager
+def _open_pipeline_client(
+    base_url: str | None = None,
+) -> Iterator[Any]:
+    if base_url:
+        with httpx.Client(base_url=base_url.rstrip("/"), timeout=60.0) as client:
+            yield client
+        return
+
+    with tempfile.TemporaryDirectory(prefix="rana-bench-") as tmpdir:
+        tmp = Path(tmpdir)
+        cfg = replace(
+            load_settings(),
+            db_path=tmp / "bench.db",
+            image_dir=tmp / "images",
+            batch_root_dir=tmp / "batches",
+        )
+        app = create_app(settings=cfg, file_store=InMemoryFileStore())
+        with TestClient(app) as client:
+            yield client
+
+
+def _mime_for_filename(name: str) -> str:
+    return _MIME_BY_SUFFIX.get(Path(name).suffix.lower(), "image/jpeg")
+
+
+def _post_receipt_to_api(
+    client: Any,
+    filename: str,
+    blob: bytes,
+    mime: str,
+    provider_name: str,
+) -> ReceiptOut:
+    resp = client.post(
+        "/api/receipts",
+        files={"file": (filename, blob, mime)},
+        params={"provider": provider_name},
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"API error {resp.status_code}: {resp.text[:200]}")
+    return ReceiptOut.model_validate(resp.json())
+
+
+def _recompress_jpeg(raw: bytes) -> bytes:
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            out = io.BytesIO()
+            img.convert("RGB").save(out, format="JPEG", quality=82)
+            return out.getvalue()
+    except Exception:
+        return raw + b"\x00"
+
+
 def run_exact_hash_trial(
     file_bytes_by_name: Mapping[str, bytes],
+    *,
+    client: Any | None = None,
+    base_url: str | None = None,
+    provider_name: str = LOCAL_PROVIDER_NAME,
 ) -> ExactHashTrialResult:
-    """Verify SHA-256 exact-copy recognition vs JPEG re-compression divergence."""
+    """Verify exact-copy duplicate=True vs JPEG re-compression via ReceiptPipeline API."""
     identical_tested = 0
     identical_matches = 0
     recomp_tested = 0
     recomp_distinct = 0
 
-    for _, raw in sorted(file_bytes_by_name.items()):
-        if not raw:
-            continue
-        digest_a = hashlib.sha256(raw).hexdigest()
-        digest_b = hashlib.sha256(bytes(raw)).hexdigest()
-        identical_tested += 1
-        if digest_a == digest_b:
-            identical_matches += 1
+    def _run_with(api_client: Any) -> None:
+        nonlocal identical_tested, identical_matches, recomp_tested, recomp_distinct
+        for name, raw in sorted(file_bytes_by_name.items()):
+            if not raw:
+                continue
+            mime = _mime_for_filename(name)
+            first = _post_receipt_to_api(api_client, name, raw, mime, provider_name)
+            dup = _post_receipt_to_api(api_client, name, bytes(raw), mime, provider_name)
+            identical_tested += 1
+            if dup.duplicate and dup.id == first.id:
+                identical_matches += 1
 
-        recompressed: bytes | None = None
-        try:
-            with Image.open(io.BytesIO(raw)) as img:
-                out = io.BytesIO()
-                img.convert("RGB").save(out, format="JPEG", quality=82)
-                recompressed = out.getvalue()
-        except Exception:
-            recompressed = raw + b"\x00"
+            recompressed = _recompress_jpeg(raw)
+            recomp_name = f"{Path(name).stem}_recomp.jpg"
+            second = _post_receipt_to_api(
+                api_client, recomp_name, recompressed, "image/jpeg", provider_name
+            )
+            recomp_tested += 1
+            if not second.duplicate and second.id != first.id:
+                recomp_distinct += 1
 
-        recomp_tested += 1
-        if hashlib.sha256(recompressed).hexdigest() != digest_a:
-            recomp_distinct += 1
+    if client is not None:
+        _run_with(client)
+    else:
+        with _open_pipeline_client(base_url=base_url) as api_client:
+            _run_with(api_client)
 
     match_rate = (
         round(identical_matches / identical_tested, 4) if identical_tested else 0.0
@@ -302,10 +526,11 @@ def format_benchmark_markdown(report: BenchmarkReport) -> str:
         f"# Rana Accuracy Benchmark — {report.dataset_name}",
         f"- **Provider:** `{report.provider}`",
         f"- **Total receipts:** {report.overall.total_cases}",
+        f"- **Errors:** {report.overall.error_count}",
         "",
-        "| Slice | Cases | Readable | Merchant Acc | Total Acc "
-        "| Item Count Acc | Mean Latency |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Slice | Cases | Readable | Raw Text | Line Items | Item Count "
+        "| Totals ($0.01) | Norm Names | Merchant (diag) | Mean Latency |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     slices: list[tuple[str, DimensionSummary]] = [("overall", report.overall)] + list(
         report.by_condition.items()
@@ -313,15 +538,17 @@ def format_benchmark_markdown(report: BenchmarkReport) -> str:
     for name, s in slices:
         lines.append(
             f"| {name} | {s.total_cases} | {_fmt_pct(s.readability_rate)} "
-            f"| {_fmt_pct(s.merchant_accuracy)} | {_fmt_pct(s.total_accuracy)} "
-            f"| {_fmt_pct(s.item_count_accuracy)} | {s.mean_latency_s:.3f}s |"
+            f"| {_fmt_pct(s.raw_text_score)} | {_fmt_pct(s.line_items_match_rate)} "
+            f"| {_fmt_pct(s.item_count_accuracy)} | {_fmt_pct(s.total_accuracy)} "
+            f"| {_fmt_pct(s.normalized_names_accuracy)} "
+            f"| {_fmt_pct(s.merchant_accuracy)} | {s.mean_latency_s:.3f}s |"
         )
     if report.exact_hash_trial is not None:
         t = report.exact_hash_trial
         lines.extend(
             [
                 "",
-                "## Exact-Hash Identity Trial (SHA-256)",
+                "## Exact-Hash Identity Trial (SHA-256 via Pipeline API)",
                 f"- **Files tested:** {t.total_files}",
                 f"- **Identical match rate:** {_fmt_pct(t.exact_match_rate)} "
                 f"({t.identical_matches}/{t.identical_pairs_tested})",
@@ -336,10 +563,11 @@ def format_benchmark_markdown(report: BenchmarkReport) -> str:
 def run_benchmark_dataset(
     dataset_dir: Path,
     *,
-    provider_name: str = "ocria-nano",
+    provider_name: str = LOCAL_PROVIDER_NAME,
     limit: int | None = None,
     include_exact_hash_trial: bool = False,
     offline_only: bool = False,
+    base_url: str | None = None,
 ) -> BenchmarkReport:
     labels_csv = dataset_dir / "labels.csv"
     if not labels_csv.exists():
@@ -349,53 +577,63 @@ def run_benchmark_dataset(
     if limit is not None and limit > 0:
         labels = labels[:limit]
 
-    cfg = load_settings()
-    provider_obj = None
-    if not offline_only:
-        reg = ProviderRegistry.from_settings(cfg)
-        provider_obj = reg.get(provider_name)
-
+    effective_provider = LOCAL_PROVIDER_NAME if offline_only else provider_name
     scores: list[ReceiptScore] = []
     file_bytes_map: dict[str, bytes] = {}
-    for label in labels:
-        media_path = dataset_dir / label.filename
-        if not media_path.exists():
-            scores.append(
-                score_receipt_extraction(label, None, latency_s=0.0, status="unreadable")
-            )
-            continue
-        blob = media_path.read_bytes()
-        file_bytes_map[label.filename] = blob
-        t0 = time.perf_counter()
-        extraction: ReceiptExtraction | None = None
-        status = "ok"
-        if offline_only or provider_obj is None:
-            stem_text = label.filename.rsplit(".", 1)[0].replace("_", " ")
-            extraction = parse_receipt_text(stem_text)
-            status = "ok" if extraction.readable else "unreadable"
-        else:
-            mime = (
-                "application/pdf"
-                if media_path.suffix.lower() == ".pdf"
-                else "image/png"
-                if media_path.suffix.lower() == ".png"
-                else "image/jpeg"
-            )
-            try:
-                extraction = provider_obj.extract(blob, mime)
-                status = "ok" if extraction.readable else "unreadable"
-            except Exception:
-                extraction = None
-                status = "unreadable"
-        dt = time.perf_counter() - t0
-        scores.append(
-            score_receipt_extraction(label, extraction, latency_s=dt, status=status)
-        )
 
-    trial = run_exact_hash_trial(file_bytes_map) if include_exact_hash_trial else None
+    with _open_pipeline_client(base_url=base_url) as client:
+        for label in labels:
+            media_path = dataset_dir / label.filename
+            if not media_path.exists():
+                scores.append(
+                    score_receipt_extraction(
+                        label,
+                        None,
+                        latency_s=0.0,
+                        status="error",
+                        error=f"File not found: {label.filename}",
+                    )
+                )
+                continue
+            blob = media_path.read_bytes()
+            file_bytes_map[label.filename] = blob
+            mime = _mime_for_filename(label.filename)
+            t0 = time.perf_counter()
+            receipt_out: ReceiptOut | None = None
+            status = "ok"
+            err_msg: str | None = None
+            try:
+                receipt_out = _post_receipt_to_api(
+                    client, label.filename, blob, mime, effective_provider
+                )
+                status = receipt_out.status
+            except Exception as exc:
+                receipt_out = None
+                status = "error"
+                err_msg = str(exc)
+            dt = time.perf_counter() - t0
+            scores.append(
+                score_receipt_extraction(
+                    label,
+                    receipt_out,
+                    latency_s=dt,
+                    status=status,
+                    error=err_msg,
+                )
+            )
+
+    trial = (
+        run_exact_hash_trial(
+            file_bytes_map,
+            base_url=base_url,
+            provider_name=effective_provider,
+        )
+        if include_exact_hash_trial
+        else None
+    )
     return aggregate_benchmark_report(
         scores,
-        provider="offline" if offline_only else provider_name,
+        provider=effective_provider,
         dataset_name=dataset_dir.name,
         exact_hash_trial=trial,
     )
@@ -411,7 +649,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         required=True,
         help="Dataset directory containing labels.csv",
     )
-    parser.add_argument("--provider", default="ocria-nano", help="OCR provider name")
+    parser.add_argument(
+        "--provider", default=LOCAL_PROVIDER_NAME, help="OCR provider name"
+    )
     parser.add_argument(
         "--limit", type=int, default=None, help="Max receipts to evaluate"
     )
@@ -423,7 +663,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--offline-only",
         action="store_true",
-        help="Run offline without external OCR calls",
+        help="Run offline using local ocria-nano through ReceiptPipeline",
+    )
+    parser.add_argument(
+        "--base-url",
+        default=None,
+        help="Optional running Rana server base URL (e.g. http://127.0.0.1:8000)",
     )
     parser.add_argument(
         "--json-out", type=Path, default=None, help="Optional JSON report output path"
@@ -439,6 +684,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         limit=args.limit,
         include_exact_hash_trial=args.exact_hash_trial,
         offline_only=args.offline_only,
+        base_url=args.base_url,
     )
     md = format_benchmark_markdown(report)
     if args.json_out:

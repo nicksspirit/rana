@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import io
+import json
+import sqlite3
 import zipfile
 
-from rana.backup import validate_backup_archive_members
+from rana.backup import MAX_MEMBER_BYTES, validate_backup_archive_members
 from rana.schemas import LineItem, ReceiptExtraction
 from tests.conftest import StubProvider, make_readable_image
 
@@ -191,3 +193,150 @@ def test_restore_db_only_backup_warns_and_flags_missing_images(app_factory) -> N
 
     rec = client.get(f"/api/receipts/{rid}").json()
     assert rec["missing_image"] is True
+
+
+def test_restore_rejects_zip_bomb_and_manifest_checksum_mismatch(
+    app_factory,
+) -> None:
+    ext = ReceiptExtraction(
+        raw_text="SAFEWAY\n2026-03-10\nMILK 5.00\nTOTAL 5.00",
+        merchant="Safeway",
+        address="100 Main St",
+        receipt_date="2026-03-10",
+        subtotal=5.00,
+        total=5.00,
+        line_items=[LineItem(name="MILK", price=5.00)],
+    )
+    client, _, _ = app_factory(
+        providers={"ocria-nano": StubProvider(handler=lambda *_a, **_kw: ext)}
+    )
+    img = make_readable_image(fmt="JPEG", width=400, seed=5)
+    created = client.post("/api/receipts", files={"file": ("r.jpg", img, "image/jpeg")})
+    assert created.status_code == 201
+    key = created.json()["image_path"]
+    valid_zip = client.get("/api/backup/export").content
+
+    # 1. Decompression bomb: > MAX_MEMBER_BYTES of zeros compresses tiny
+    bomb_buf = io.BytesIO()
+    with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("rana.db", b"\x00" * (MAX_MEMBER_BYTES + 1024))
+    bomb_res = client.post(
+        "/api/backup/restore",
+        files={"file": ("bomb.zip", bomb_buf.getvalue(), "application/zip")},
+    )
+    assert bomb_res.status_code == 400
+    assert "exceeds" in bomb_res.json()["detail"].lower()
+
+    # 2. Manifest non-dict JSON
+    bad_manifest_buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(valid_zip), "r") as src:
+        with zipfile.ZipFile(bad_manifest_buf, "w") as dst:
+            for name in src.namelist():
+                if name == "manifest.json":
+                    dst.writestr(name, b"[]")
+                else:
+                    dst.writestr(name, src.read(name))
+    res_arr = client.post(
+        "/api/backup/restore",
+        files={"file": ("arr.zip", bad_manifest_buf.getvalue(), "application/zip")},
+    )
+    assert res_arr.status_code == 400
+
+    # 3. Manifest db_sha256 mismatch
+    bad_db_sha_buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(valid_zip), "r") as src:
+        with zipfile.ZipFile(bad_db_sha_buf, "w") as dst:
+            for name in src.namelist():
+                if name == "manifest.json":
+                    m = json.loads(src.read(name))
+                    m["db_sha256"] = "0" * 64
+                    dst.writestr(name, json.dumps(m))
+                else:
+                    dst.writestr(name, src.read(name))
+    res_db = client.post(
+        "/api/backup/restore",
+        files={"file": ("bad_db_sha.zip", bad_db_sha_buf.getvalue(), "application/zip")},
+    )
+    assert res_db.status_code == 400
+    assert "checksum" in res_db.json()["detail"].lower()
+
+    # 4. Manifest file_sha256s mismatch
+    bad_img_sha_buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(valid_zip), "r") as src:
+        with zipfile.ZipFile(bad_img_sha_buf, "w") as dst:
+            for name in src.namelist():
+                if name == "manifest.json":
+                    m = json.loads(src.read(name))
+                    m["file_sha256s"][key] = "f" * 64
+                    dst.writestr(name, json.dumps(m))
+                else:
+                    dst.writestr(name, src.read(name))
+    res_img = client.post(
+        "/api/backup/restore",
+        files={
+            "file": ("bad_img_sha.zip", bad_img_sha_buf.getvalue(), "application/zip")
+        },
+    )
+    assert res_img.status_code == 400
+    assert "checksum" in res_img.json()["detail"].lower()
+
+
+def test_restore_overwrites_corrupted_image_and_migrates_older_db(
+    app_factory, tmp_path
+) -> None:
+    ext = ReceiptExtraction(
+        raw_text="SAFEWAY\n2026-03-10\nMILK 5.00\nTOTAL 5.00",
+        merchant="Safeway",
+        address="100 Main St",
+        receipt_date="2026-03-10",
+        subtotal=5.00,
+        total=5.00,
+        line_items=[LineItem(name="MILK", price=5.00)],
+    )
+    client, _, _ = app_factory(
+        providers={"ocria-nano": StubProvider(handler=lambda *_a, **_kw: ext)}
+    )
+    img = make_readable_image(fmt="JPEG", width=400, seed=6)
+    created = client.post("/api/receipts", files={"file": ("r.jpg", img, "image/jpeg")})
+    assert created.status_code == 201
+    rid = created.json()["id"]
+    key = created.json()["image_path"]
+    valid_zip = client.get("/api/backup/export").content
+
+    # Corrupt existing image on disk/store
+    file_store = client.app.state.container.file_store
+    file_store.delete(key)
+    file_store.save(key, b"corrupted-truncated-bytes")
+    assert file_store.read_bytes(key) == b"corrupted-truncated-bytes"
+
+    rest = client.post(
+        "/api/backup/restore",
+        files={"file": ("valid.zip", valid_zip, "application/zip")},
+    )
+    assert rest.status_code == 200
+    assert file_store.read_bytes(key) == img
+    assert client.get(f"/api/receipts/{rid}/image").content == img
+
+    # Restore an older-schema DB missing newer columns (e.g. missing_image)
+    old_db = tmp_path / "old_rana.db"
+    with zipfile.ZipFile(io.BytesIO(valid_zip), "r") as src_zf:
+        old_db.write_bytes(src_zf.read("rana.db"))
+    conn = sqlite3.connect(str(old_db))
+    conn.execute("ALTER TABLE receipts DROP COLUMN missing_image")
+    conn.commit()
+    conn.close()
+
+    old_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(old_zip_buf, "w") as zf:
+        zf.writestr("rana.db", old_db.read_bytes())
+        zf.writestr(f"receipt_images/{key}", img)
+
+    old_rest = client.post(
+        "/api/backup/restore",
+        files={"file": ("old.zip", old_zip_buf.getvalue(), "application/zip")},
+    )
+    assert old_rest.status_code == 200
+    assert old_rest.json()["restored_receipts"] == 1
+    migrated = client.get("/api/receipts/1")
+    assert migrated.status_code == 200
+    assert migrated.json()["missing_image"] is False

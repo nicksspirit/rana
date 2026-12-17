@@ -475,11 +475,11 @@ class ReceiptRepository:
         self._initialized = False
         self._init_lock = threading.Lock()
 
-    def initialize(self) -> None:
-        if self._initialized:
+    def initialize(self, *, force: bool = False) -> None:
+        if self._initialized and not force:
             return
         with self._init_lock:
-            if self._initialized:
+            if self._initialized and not force:
                 return
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             with closing(sqlite3.connect(self.db_path, timeout=30.0)) as conn:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
@@ -78,6 +79,11 @@ async def restore_backup(
         )
     except BackupValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except sqlite3.OperationalError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Database is locked or busy; retry restore: {exc}",
+        ) from exc
 
     return {
         "restored_receipts": res.restored_receipts,

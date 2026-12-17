@@ -1230,7 +1230,15 @@ function bindEvents() {
     els.backupRestoreForm.addEventListener("submit", (e) => {
       e.preventDefault();
       const file = els.backupFileInput?.files?.[0];
-      if (file) void restorePairedBackup(file);
+      if (!file) return;
+      if (
+        !window.confirm(
+          "Restoring a backup will overwrite the current database and matching images. Continue?"
+        )
+      ) {
+        return;
+      }
+      void restorePairedBackup(file);
     });
   }
   if (els.dashboardFilterForm) {
@@ -1541,6 +1549,8 @@ function switchView(view) {
 
 async function restorePairedBackup(file) {
   if (!els.backupStatusBanner) return;
+  const submitBtn = els.backupRestoreForm?.querySelector('button[type="submit"]');
+  if (submitBtn) submitBtn.disabled = true;
   els.backupStatusBanner.hidden = false;
   els.backupStatusBanner.className = "toast";
   els.backupStatusBanner.textContent = "Restoring backup...";
@@ -1550,19 +1560,23 @@ async function restorePairedBackup(file) {
     const res = await fetch("/api/backup/restore", { method: "POST", body: fd });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      els.backupStatusBanner.className = "toast toast-error";
+      els.backupStatusBanner.className = "toast toast-err";
       els.backupStatusBanner.textContent = data.detail || "Restore failed";
       return;
     }
     const warnText = (data.warnings || []).length ? ` Warnings: ${data.warnings.join(" ")}` : "";
-    els.backupStatusBanner.className = data.missing_image_folder_warning ? "toast toast-warn" : "toast";
+    els.backupStatusBanner.className = (data.warnings || []).length
+      ? "toast toast-warn"
+      : "toast toast-ok";
     els.backupStatusBanner.textContent =
       `Restored ${data.restored_receipts} receipt(s) and ${data.restored_files} image(s).${warnText}`;
     if (els.backupFileInput) els.backupFileInput.value = "";
     await Promise.all([loadReceipts(), loadBacklog()]);
   } catch (err) {
-    els.backupStatusBanner.className = "toast toast-error";
+    els.backupStatusBanner.className = "toast toast-err";
     els.backupStatusBanner.textContent = `Restore error: ${err?.message || "network error"}`;
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
   }
 }
 

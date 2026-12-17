@@ -5,6 +5,7 @@ import io
 import json
 import sqlite3
 import tempfile
+import threading
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -13,6 +14,13 @@ from pathlib import Path
 
 from rana.filestore import FileStore, clean_key
 from rana.storage import ReceiptRepository
+
+MAX_BACKUP_ENTRIES = 10_000
+MAX_MEMBER_BYTES = 100 * 1024 * 1024
+MAX_TOTAL_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
+
+_SQLITE_TIMEOUT_S = 30.0
+_RESTORE_LOCK = threading.Lock()
 
 
 class BackupValidationError(ValueError):
@@ -73,6 +81,39 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _read_zip_member_bounded(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    remaining_budget: int,
+) -> bytes:
+    """Read a zip member with strict per-member and total uncompressed byte caps."""
+    if info.file_size > MAX_MEMBER_BYTES:
+        raise BackupValidationError(
+            f"Backup member {info.filename!r} exceeds maximum member size "
+            f"({MAX_MEMBER_BYTES} bytes)"
+        )
+    if info.file_size > remaining_budget:
+        raise BackupValidationError(
+            "Backup archive exceeds maximum total uncompressed size "
+            f"({MAX_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+        )
+    cap = min(MAX_MEMBER_BYTES, remaining_budget)
+    with zf.open(info, "r") as stream:
+        data = stream.read(cap + 1)
+    if len(data) > MAX_MEMBER_BYTES:
+        raise BackupValidationError(
+            f"Backup member {info.filename!r} exceeds maximum member size "
+            f"({MAX_MEMBER_BYTES} bytes)"
+        )
+    if len(data) > remaining_budget:
+        raise BackupValidationError(
+            "Backup archive exceeds maximum total uncompressed size "
+            f"({MAX_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+        )
+    return data
+
+
 def create_paired_backup(db_path: Path, file_store: FileStore) -> bytes:
     """Create a paired .zip backup containing a consistent SQLite snapshot and images."""
     if not db_path.exists():
@@ -80,8 +121,8 @@ def create_paired_backup(db_path: Path, file_store: FileStore) -> bytes:
 
     with tempfile.TemporaryDirectory(prefix="rana-backup-") as tmpdir:
         snap_path = Path(tmpdir) / "rana.db"
-        src_conn = sqlite3.connect(str(db_path))
-        dst_conn = sqlite3.connect(str(snap_path))
+        src_conn = sqlite3.connect(str(db_path), timeout=_SQLITE_TIMEOUT_S)
+        dst_conn = sqlite3.connect(str(snap_path), timeout=_SQLITE_TIMEOUT_S)
         try:
             src_conn.backup(dst_conn)
         finally:
@@ -93,33 +134,33 @@ def create_paired_backup(db_path: Path, file_store: FileStore) -> bytes:
     db_sha256 = _sha256_bytes(db_bytes)
     keys = sorted(file_store.list_keys())
     file_sha256s: dict[str, str] = {}
-    image_blobs: dict[str, bytes] = {}
-    for key in keys:
-        blob = file_store.read_bytes(key)
-        image_blobs[key] = blob
-        file_sha256s[key] = _sha256_bytes(blob)
-
-    manifest = {
-        "format_version": 1,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "db_sha256": db_sha256,
-        "image_count": len(keys),
-        "file_sha256s": file_sha256s,
-    }
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("rana.db", db_bytes)
-        zf.writestr("manifest.json", json.dumps(manifest, indent=2, sort_keys=True))
         zf.writestr("receipt_images/", b"")
-        for key, blob in image_blobs.items():
+        for key in keys:
+            try:
+                blob = file_store.read_bytes(key)
+            except FileNotFoundError:
+                continue
+            file_sha256s[key] = _sha256_bytes(blob)
             zf.writestr(f"receipt_images/{key}", blob)
+
+        manifest = {
+            "format_version": 1,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "db_sha256": db_sha256,
+            "image_count": len(file_sha256s),
+            "file_sha256s": file_sha256s,
+        }
+        zf.writestr("manifest.json", json.dumps(manifest, indent=2, sort_keys=True))
     return buf.getvalue()
 
 
 def _validate_sqlite_snapshot(snap_path: Path) -> None:
     try:
-        conn = sqlite3.connect(str(snap_path))
+        conn = sqlite3.connect(str(snap_path), timeout=_SQLITE_TIMEOUT_S)
     except sqlite3.Error as exc:
         raise BackupValidationError(f"Invalid SQLite database: {exc}") from exc
     try:
@@ -137,6 +178,52 @@ def _validate_sqlite_snapshot(snap_path: Path) -> None:
         conn.close()
 
 
+def _verify_manifest(
+    manifest_raw: bytes,
+    db_bytes: bytes,
+    image_entries: Sequence[tuple[str, bytes]],
+) -> None:
+    try:
+        manifest = json.loads(manifest_raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BackupValidationError(f"Invalid manifest.json: {exc}") from exc
+
+    if not isinstance(manifest, dict):
+        raise BackupValidationError("Invalid manifest.json: expected JSON object")
+
+    expected_db_sha = manifest.get("db_sha256")
+    if expected_db_sha is not None:
+        if (
+            not isinstance(expected_db_sha, str)
+            or _sha256_bytes(db_bytes) != expected_db_sha
+        ):
+            raise BackupValidationError("Backup rana.db checksum mismatch")
+
+    file_sha256s = manifest.get("file_sha256s")
+    if file_sha256s is not None:
+        if not isinstance(file_sha256s, dict):
+            raise BackupValidationError(
+                "Invalid manifest.json: file_sha256s must be an object"
+            )
+        for key, blob in image_entries:
+            if key in file_sha256s and _sha256_bytes(blob) != file_sha256s[key]:
+                raise BackupValidationError(f"Backup image checksum mismatch for {key}")
+
+
+def _restore_file_overwrite_if_differ(
+    file_store: FileStore, key: str, blob: bytes
+) -> None:
+    if file_store.exists(key):
+        try:
+            existing = file_store.read_bytes(key)
+        except FileNotFoundError:
+            existing = None
+        if existing == blob:
+            return
+        file_store.delete(key)
+    file_store.save(key, blob)
+
+
 def restore_paired_backup(
     zip_bytes: bytes,
     db_path: Path,
@@ -152,66 +239,97 @@ def restore_paired_backup(
     except zipfile.BadZipFile as exc:
         raise BackupValidationError("Invalid or corrupt ZIP archive") from exc
 
-    with zf:
-        names = zf.namelist()
-        valid, warnings, err = validate_backup_archive_members(names)
-        if not valid:
-            raise BackupValidationError(err or "Invalid backup archive")
+    with _RESTORE_LOCK:
+        with zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_BACKUP_ENTRIES:
+                raise BackupValidationError(
+                    f"Backup archive exceeds maximum entry count ({MAX_BACKUP_ENTRIES})"
+                )
+            names = [info.filename for info in infos]
+            valid, warnings, err = validate_backup_archive_members(names)
+            if not valid:
+                raise BackupValidationError(err or "Invalid backup archive")
 
-        if "manifest.json" in names:
-            try:
-                json.loads(zf.read("manifest.json").decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise BackupValidationError(f"Invalid manifest.json: {exc}") from exc
+            info_by_norm = {info.filename.replace("\\", "/"): info for info in infos}
+            remaining_budget = MAX_TOTAL_UNCOMPRESSED_BYTES
 
-        db_bytes = zf.read("rana.db")
-        if not db_bytes:
-            raise BackupValidationError("Backup rana.db is empty")
+            db_info = info_by_norm["rana.db"]
+            db_bytes = _read_zip_member_bounded(
+                zf, db_info, remaining_budget=remaining_budget
+            )
+            remaining_budget -= len(db_bytes)
+            if not db_bytes:
+                raise BackupValidationError("Backup rana.db is empty")
 
-        image_entries: list[tuple[str, bytes]] = []
-        for member in names:
-            norm = member.replace("\\", "/")
-            if not norm.startswith("receipt_images/") or norm.endswith("/"):
-                continue
-            rel = norm[len("receipt_images/") :]
-            try:
-                key = clean_key(rel)
-            except ValueError as exc:
-                raise BackupValidationError(f"Invalid image key {rel!r}: {exc}") from exc
-            image_entries.append((key, zf.read(member)))
+            manifest_bytes: bytes | None = None
+            if "manifest.json" in info_by_norm:
+                manifest_bytes = _read_zip_member_bounded(
+                    zf,
+                    info_by_norm["manifest.json"],
+                    remaining_budget=remaining_budget,
+                )
+                remaining_budget -= len(manifest_bytes)
 
-        with tempfile.TemporaryDirectory(prefix="rana-restore-") as tmpdir:
-            tmp_db = Path(tmpdir) / "rana.db"
-            tmp_db.write_bytes(db_bytes)
-            _validate_sqlite_snapshot(tmp_db)
+            image_entries: list[tuple[str, bytes]] = []
+            for info in infos:
+                norm = info.filename.replace("\\", "/")
+                if not norm.startswith("receipt_images/") or norm.endswith("/"):
+                    continue
+                rel = norm[len("receipt_images/") :]
+                try:
+                    key = clean_key(rel)
+                except ValueError as exc:
+                    raise BackupValidationError(
+                        f"Invalid image key {rel!r}: {exc}"
+                    ) from exc
+                blob = _read_zip_member_bounded(
+                    zf, info, remaining_budget=remaining_budget
+                )
+                remaining_budget -= len(blob)
+                image_entries.append((key, blob))
 
-            # Atomic SQLite restore via Connection.backup into live db_path
-            db_path.parent.mkdir(parents=True, exist_ok=True)
-            src_conn = sqlite3.connect(str(tmp_db))
-            dst_conn = sqlite3.connect(str(db_path))
-            try:
-                src_conn.backup(dst_conn)
-            finally:
-                dst_conn.close()
-                src_conn.close()
+            if manifest_bytes is not None:
+                _verify_manifest(manifest_bytes, db_bytes, image_entries)
 
-    # Restore image files into FileStore
-    restored_files = 0
-    for key, blob in image_entries:
-        file_store.save(key, blob)
-        restored_files += 1
+            with tempfile.TemporaryDirectory(prefix="rana-restore-") as tmpdir:
+                tmp_db = Path(tmpdir) / "rana.db"
+                tmp_db.write_bytes(db_bytes)
+                _validate_sqlite_snapshot(tmp_db)
+                try:
+                    ReceiptRepository(tmp_db).initialize(force=True)
+                except sqlite3.Error as exc:
+                    raise BackupValidationError(
+                        f"Backup database migration failed: {exc}"
+                    ) from exc
 
-    # Ensure schema migrations and verify image presence for all restored receipts
-    repo.initialize()
-    existing_keys = set(file_store.list_keys())
-    refs = repo.list_all_receipt_image_paths()
-    missing_images_count = 0
-    for rid, image_path, currently_missing in refs:
-        is_missing = image_path not in existing_keys
-        if is_missing != currently_missing:
-            repo.flag_missing_image(rid, missing=is_missing)
-        if is_missing:
-            missing_images_count += 1
+                # Atomic SQLite restore via Connection.backup into live db_path
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+                src_conn = sqlite3.connect(str(tmp_db), timeout=_SQLITE_TIMEOUT_S)
+                dst_conn = sqlite3.connect(str(db_path), timeout=_SQLITE_TIMEOUT_S)
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+                    src_conn.close()
+
+        # Restore image files into FileStore (overwriting corrupted/stale files)
+        restored_files = 0
+        for key, blob in image_entries:
+            _restore_file_overwrite_if_differ(file_store, key, blob)
+            restored_files += 1
+
+        # Force re-initialize so WAL mode and schema migrations are guaranteed
+        repo.initialize(force=True)
+        existing_keys = set(file_store.list_keys())
+        refs = repo.list_all_receipt_image_paths()
+        missing_images_count = 0
+        for rid, image_path, currently_missing in refs:
+            is_missing = image_path not in existing_keys
+            if is_missing != currently_missing:
+                repo.flag_missing_image(rid, missing=is_missing)
+            if is_missing:
+                missing_images_count += 1
 
     missing_folder_warning = any("receipt_images/" in w for w in warnings)
     if missing_images_count > 0 and not missing_folder_warning:
