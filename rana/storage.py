@@ -234,22 +234,18 @@ CREATE TABLE IF NOT EXISTS store_aliases (
 
 CREATE TABLE IF NOT EXISTS suggested_aliases (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    store_key TEXT NOT NULL DEFAULT '*',
     shorthand_norm TEXT NOT NULL,
     shorthand_sample TEXT NOT NULL,
     suggested_name TEXT NOT NULL,
     item_type TEXT NOT NULL DEFAULT 'grocery',
     status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'promoted', 'dismissed', 'declined')),
     promoted_variant_id INTEGER REFERENCES canonical_variants(id) ON DELETE SET NULL,
+    variant_id INTEGER REFERENCES canonical_variants(id) ON DELETE SET NULL,
+    receipt_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    UNIQUE(shorthand_norm, suggested_name)
-);
-
-CREATE TABLE IF NOT EXISTS suggested_alias_receipts (
-    suggestion_id INTEGER NOT NULL REFERENCES suggested_aliases(id) ON DELETE CASCADE,
-    receipt_id INTEGER NOT NULL REFERENCES receipts(id) ON DELETE CASCADE,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (suggestion_id, receipt_id)
+    UNIQUE(store_key, shorthand_norm, suggested_name)
 );
 
 CREATE TABLE IF NOT EXISTS manual_alias_edits (
@@ -363,6 +359,7 @@ def _row_to_receipt_out(
     chunk_rows: Sequence[Mapping[str, Any]],
     *,
     duplicate: bool = False,
+    backlog_row: Mapping[str, Any] | None = None,
 ) -> ReceiptOut:
     rid = int(row["id"])
     raw_dup_status = str(row["dup_check_status"] or "checked_clear")
@@ -435,6 +432,8 @@ def _row_to_receipt_out(
         ocr_confidence=row["ocr_confidence"],
         needs_review=bool(row["needs_review"]),
         review_reason=row["review_reason"],
+        backlog_status=backlog_row["review_status"] if backlog_row else None,
+        backlog_added_at=backlog_row["added_at"] if backlog_row else None,
         excluded_from_stats=bool(row["excluded_from_stats"]),
         duplicate_status=dup_status,
         duplicate_of_receipt_id=int(row["dup_of_receipt_id"]) if row["dup_of_receipt_id"] is not None else None,
@@ -470,6 +469,45 @@ class ReceiptRepository:
                     _apply_additive_columns(conn, "receipts", _RECEIPTS_MIGRATIONS)
                     _apply_additive_columns(conn, "line_items", _LINE_ITEMS_MIGRATIONS)
                     _apply_additive_columns(conn, "suggested_aliases", _SUGGESTED_ALIASES_MIGRATIONS)
+                    sa_row = conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'suggested_aliases'"
+                    ).fetchone()
+                    if sa_row and sa_row[0] and "UNIQUE(store_key" not in sa_row[0]:
+                        conn.execute("ALTER TABLE suggested_aliases RENAME TO suggested_aliases_old")
+                        conn.execute(
+                            """
+                            CREATE TABLE suggested_aliases (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                store_key TEXT NOT NULL DEFAULT '*',
+                                shorthand_norm TEXT NOT NULL,
+                                shorthand_sample TEXT NOT NULL,
+                                suggested_name TEXT NOT NULL,
+                                item_type TEXT NOT NULL DEFAULT 'grocery',
+                                status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'promoted', 'dismissed', 'declined')),
+                                promoted_variant_id INTEGER REFERENCES canonical_variants(id) ON DELETE SET NULL,
+                                variant_id INTEGER REFERENCES canonical_variants(id) ON DELETE SET NULL,
+                                receipt_count INTEGER NOT NULL DEFAULT 0,
+                                created_at TEXT NOT NULL,
+                                updated_at TEXT NOT NULL,
+                                UNIQUE(store_key, shorthand_norm, suggested_name)
+                            )
+                            """
+                        )
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO suggested_aliases (
+                                id, store_key, shorthand_norm, shorthand_sample, suggested_name,
+                                item_type, status, promoted_variant_id, variant_id, receipt_count,
+                                created_at, updated_at
+                            )
+                            SELECT id, COALESCE(store_key, '*'), shorthand_norm, shorthand_sample, suggested_name,
+                                item_type, status, promoted_variant_id, variant_id, COALESCE(receipt_count, 0),
+                                created_at, updated_at
+                            FROM suggested_aliases_old
+                            """
+                        )
+                        conn.execute("DROP TABLE suggested_aliases_old")
+                    conn.execute("DROP TABLE IF EXISTS suggested_alias_receipts")
                     idx_row = conn.execute(
                         "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_variants_identity'"
                     ).fetchone()
@@ -509,7 +547,11 @@ class ReceiptRepository:
             "FROM receipt_chunks WHERE receipt_id = ? ORDER BY chunk_index ASC",
             (rid,),
         ).fetchall()
-        return _row_to_receipt_out(row, item_rows, chunk_rows, duplicate=duplicate)
+        backlog_row = conn.execute(
+            "SELECT review_status, added_at FROM receipt_backlog WHERE receipt_id = ?",
+            (rid,),
+        ).fetchone()
+        return _row_to_receipt_out(row, item_rows, chunk_rows, duplicate=duplicate, backlog_row=backlog_row)
 
     def _insert_children(
         self,
@@ -680,9 +722,11 @@ class ReceiptRepository:
         enrichment_error: str | None,
         extraction: ReceiptExtraction,
         chunks: Sequence[ChunkRecord],
+        ocr_total: float | None = None,
     ) -> ReceiptOut | None:
         now = _utc_now()
         chunks_total, chunks_succeeded, chunks_failed = summarize_chunk_counts(chunks, status)
+        effective_ocr_total = ocr_total if ocr_total is not None else extraction.total
 
         with self._connect() as conn:
             existing = conn.execute("SELECT id FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
@@ -695,7 +739,9 @@ class ReceiptRepository:
                     image_sha256 = ?, mime_type = ?, provider = ?, fallback_from = ?,
                     enrichment_error = ?, merchant = ?, address = ?, receipt_date = ?,
                     subtotal = ?, tax = ?, fees = ?, total = ?, ocr_total = ?, card_last4 = ?, raw_text = ?,
-                    chunks_total = ?, chunks_succeeded = ?, chunks_failed = ?, updated_at = ?
+                    chunks_total = ?, chunks_succeeded = ?, chunks_failed = ?,
+                    dup_check_status = 'checked_clear', dup_of_receipt_id = NULL, dup_skip_reason = NULL,
+                    updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -715,7 +761,7 @@ class ReceiptRepository:
                     extraction.tax,
                     extraction.fees,
                     extraction.total,
-                    extraction.total,
+                    effective_ocr_total,
                     extraction.card_last4,
                     extraction.raw_text,
                     chunks_total,
@@ -743,9 +789,11 @@ class ReceiptRepository:
         extraction: ReceiptExtraction,
         chunks: Sequence[ChunkRecord],
         expected_sha256: str | None = None,
+        ocr_total: float | None = None,
     ) -> ReceiptOut | None:
         now = _utc_now()
         chunks_total, chunks_succeeded, chunks_failed = summarize_chunk_counts(chunks, status)
+        effective_ocr_total = ocr_total if ocr_total is not None else extraction.total
 
         with self._connect() as conn:
             where_clause = "WHERE id = ?" if expected_sha256 is None else "WHERE id = ? AND image_sha256 = ?"
@@ -762,7 +810,7 @@ class ReceiptRepository:
                 extraction.tax,
                 extraction.fees,
                 extraction.total,
-                extraction.total,
+                effective_ocr_total,
                 extraction.card_last4,
                 extraction.raw_text,
                 chunks_total,
@@ -1341,6 +1389,7 @@ class ReceiptRepository:
         review_reason: str | None,
         excluded_from_stats: bool,
         missing_image: bool | None = None,
+        ocr_reran: bool = False,
     ) -> ReceiptOut | None:
         now = _utc_now()
         with self._connect() as conn:
@@ -1352,6 +1401,25 @@ class ReceiptRepository:
             if current_dup_status == "resolved_not_duplicate" and duplicate_status == "suspected_duplicate":
                 duplicate_status = "resolved_not_duplicate"
                 duplicate_of_receipt_id = None
+
+            backlog_row = conn.execute(
+                "SELECT review_status, reason FROM receipt_backlog WHERE receipt_id = ?",
+                (receipt_id,),
+            ).fetchone()
+            existing_backlog_status = str(backlog_row["review_status"]) if backlog_row else None
+
+            if existing_backlog_status == "rejected":
+                needs_review = True
+                excluded_from_stats = True
+                review_reason = review_reason or str(backlog_row["reason"] or "rejected")
+            elif (
+                not ocr_reran
+                and existing_backlog_status in {"confirmed", "amended"}
+                and review_reason == "low_confidence"
+            ):
+                needs_review = False
+                review_reason = None
+                excluded_from_stats = False
 
             miss_val = (1 if missing_image else 0) if missing_image is not None else int(row["missing_image"] or 0)
             conn.execute(
@@ -1387,7 +1455,13 @@ class ReceiptRepository:
                     receipt_id,
                 ),
             )
-            if needs_review and review_reason:
+            if existing_backlog_status == "rejected":
+                if review_reason:
+                    conn.execute(
+                        "UPDATE receipt_backlog SET reason = ? WHERE receipt_id = ?",
+                        (review_reason, receipt_id),
+                    )
+            elif needs_review and review_reason:
                 conn.execute(
                     """
                     INSERT INTO receipt_backlog (receipt_id, reason, review_status, added_at)
@@ -1452,8 +1526,9 @@ class ReceiptRepository:
         receipt_id: int,
         patch: ReceiptPatchIn,
         *,
-        embedder: EmbeddingProvider,
+        embedder: EmbeddingProvider | None = None,
     ) -> ReceiptOut | None:
+        del embedder
         existing = self.get(receipt_id)
         if existing is None:
             return None
@@ -1471,22 +1546,6 @@ class ReceiptRepository:
         )
         scope_key = store_key if store_type == "restaurant" else None
 
-        # Pre-resolve any canonical_name variants outside the write transaction
-        resolved_variants: dict[int, CanonicalVariantOut] = {}
-        if patch.line_items:
-            for idx, item_patch in enumerate(patch.line_items):
-                if item_patch.canonical_name and item_patch.canonical_name.strip():
-                    resolved_variants[idx] = self.get_or_create_canonical_variant(
-                        canonical_name=item_patch.canonical_name.strip(),
-                        item_type=store_type,
-                        parent_category=item_patch.parent_category,
-                        subcategory=item_patch.subcategory,
-                        restaurant_scope_key=scope_key,
-                        size_value=None,
-                        size_unit=None,
-                        embedder=embedder,
-                    )
-
         now = _utc_now()
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
@@ -1494,14 +1553,19 @@ class ReceiptRepository:
                 return None
             existing_overrides = json.loads(row["manual_overrides_json"]) if row["manual_overrides_json"] else {}
             header_fields = ("merchant", "address", "receipt_date", "subtotal", "tax", "fees", "total", "card_last4")
+            any_changed = False
             for field in header_fields:
                 if field in patch.model_fields_set:
-                    existing_overrides[field] = getattr(patch, field)
+                    new_val = getattr(patch, field)
+                    if new_val != row[field]:
+                        existing_overrides[field] = new_val
+                        any_changed = True
 
             total_manually_edited = int(row["total_manually_edited"] or 0)
-            if "total" in patch.model_fields_set:
+            if "total" in patch.model_fields_set and patch.total != row["total"]:
                 total_manually_edited = 1
 
+            is_manual_edit = 1 if (any_changed or int(row["is_manual_edit"] or 0)) else 0
             conn.execute(
                 """
                 UPDATE receipts SET
@@ -1514,7 +1578,7 @@ class ReceiptRepository:
                     total = ?,
                     card_last4 = ?,
                     total_manually_edited = ?,
-                    is_manual_edit = 1,
+                    is_manual_edit = ?,
                     manual_overrides_json = ?,
                     updated_at = ?
                 WHERE id = ?
@@ -1529,6 +1593,7 @@ class ReceiptRepository:
                     existing_overrides.get("total", row["total"]),
                     existing_overrides.get("card_last4", row["card_last4"]),
                     total_manually_edited,
+                    is_manual_edit,
                     json.dumps(existing_overrides),
                     now,
                     receipt_id,
@@ -1536,7 +1601,7 @@ class ReceiptRepository:
             )
 
             if patch.line_items:
-                for idx, ip in enumerate(patch.line_items):
+                for ip in patch.line_items:
                     target = None
                     if ip.id is not None:
                         target = conn.execute(
@@ -1551,55 +1616,70 @@ class ReceiptRepository:
                     if target is None:
                         continue
 
-                    new_name = ip.name if "name" in ip.model_fields_set and ip.name is not None else target["name"]
-                    name_edited = 1 if ("name" in ip.model_fields_set and ip.name is not None) else int(target["name_manually_edited"] or 0)
-                    new_price = ip.price if "price" in ip.model_fields_set else target["price"]
-                    price_edited = 1 if "price" in ip.model_fields_set else int(target["price_manually_edited"] or 0)
+                    supplied_name = ip.name if "name" in ip.model_fields_set and ip.name is not None else target["name"]
+                    name_changed = supplied_name != target["name"]
+                    supplied_canon = (
+                        ip.canonical_name.strip()
+                        if "canonical_name" in ip.model_fields_set and ip.canonical_name and ip.canonical_name.strip()
+                        else None
+                    )
+                    canon_changed = supplied_canon is not None and supplied_canon != target["canonical_name"]
+                    name_edited = 1 if (name_changed or canon_changed or int(target["name_manually_edited"] or 0)) else 0
 
-                    var = resolved_variants.get(idx)
-                    if var is not None:
+                    supplied_price = ip.price if "price" in ip.model_fields_set else target["price"]
+                    price_changed = "price" in ip.model_fields_set and supplied_price != target["price"]
+                    price_edited = 1 if (price_changed or int(target["price_manually_edited"] or 0)) else 0
+
+                    if not (name_changed or price_changed or canon_changed):
+                        continue
+
+                    conn.execute("UPDATE receipts SET is_manual_edit = 1 WHERE id = ?", (receipt_id,))
+                    effective_canon = supplied_canon or (supplied_name if name_changed else target["canonical_name"])
+                    raw_for_alias = target["ocr_name"] or target["name"]
+
+                    if supplied_canon is not None or (name_changed and supplied_name != raw_for_alias):
+                        p_cat = ip.parent_category if "parent_category" in ip.model_fields_set else target["parent_category"]
+                        sub_cat = ip.subcategory if "subcategory" in ip.model_fields_set else target["subcategory"]
+                        p_cat, sub_cat = flatten_hierarchy([x for x in (p_cat, sub_cat) if x])
                         conn.execute(
                             """
                             UPDATE line_items SET
                                 name = ?, name_manually_edited = ?,
                                 price = ?, price_manually_edited = ?,
-                                variant_id = ?, canonical_name = ?,
+                                canonical_name = ?,
                                 item_type = ?, normalization_status = 'matched',
                                 parent_category = ?, subcategory = ?, restaurant_scope_key = ?
                             WHERE id = ?
                             """,
                             (
-                                new_name,
+                                supplied_name,
                                 name_edited,
-                                new_price,
+                                supplied_price,
                                 price_edited,
-                                var.id,
-                                var.canonical_name,
-                                var.item_type,
-                                var.parent_category,
-                                var.subcategory,
-                                var.restaurant_scope_key,
+                                effective_canon,
+                                store_type,
+                                p_cat,
+                                sub_cat,
+                                scope_key,
                                 int(target["id"]),
                             ),
                         )
-                        raw_for_alias = target["ocr_name"] or target["name"]
                         shorthand_norm = normalize_shorthand_key(raw_for_alias)
-                        if shorthand_norm:
+                        if shorthand_norm and effective_canon:
                             conn.execute(
                                 """
                                 INSERT INTO manual_alias_edits (
                                     receipt_id, store_key, raw_name, shorthand_norm,
                                     canonical_name, variant_id, item_type, created_at
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
                                 """,
                                 (
                                     receipt_id,
                                     store_key,
                                     raw_for_alias,
                                     shorthand_norm,
-                                    var.canonical_name,
-                                    var.id,
-                                    var.item_type,
+                                    effective_canon,
+                                    store_type,
                                     now,
                                 ),
                             )
@@ -1611,7 +1691,7 @@ class ReceiptRepository:
                                 price = ?, price_manually_edited = ?
                             WHERE id = ?
                             """,
-                            (new_name, name_edited, new_price, price_edited, int(target["id"])),
+                            (supplied_name, name_edited, supplied_price, price_edited, int(target["id"])),
                         )
 
             updated = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
@@ -1658,18 +1738,34 @@ class ReceiptRepository:
             updated = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
             return self._build_receipt_out(conn, updated)
 
-    def list_backlog(self, *, reason: str | None = None) -> BacklogOut:
+    def list_backlog(
+        self,
+        *,
+        reason: str | None = None,
+        review_status: str | None = None,
+    ) -> BacklogOut:
         with self._connect() as conn:
             all_rows = conn.execute(
-                "SELECT * FROM receipts WHERE needs_review = 1 ORDER BY id DESC"
+                """
+                SELECT r.*, b.review_status AS b_review_status, b.added_at AS b_added_at
+                FROM receipts r
+                LEFT JOIN receipt_backlog b ON b.receipt_id = r.id
+                WHERE r.needs_review = 1 OR b.review_status = 'rejected'
+                ORDER BY r.id DESC
+                """
             ).fetchall()
             counts: dict[str, int] = {}
             filtered_rows: list[sqlite3.Row] = []
             for r in all_rows:
+                b_status = str(r["b_review_status"] or "pending")
                 r_reason = str(r["review_reason"] or "unknown")
-                counts[r_reason] = counts.get(r_reason, 0) + 1
-                if reason is None or r_reason == reason:
-                    filtered_rows.append(r)
+                if b_status == "pending":
+                    counts[r_reason] = counts.get(r_reason, 0) + 1
+                if reason is not None and r_reason != reason:
+                    continue
+                if review_status is not None and b_status != review_status:
+                    continue
+                filtered_rows.append(r)
 
             items: list[ReceiptOut] = [self._build_receipt_out(conn, r) for r in filtered_rows]
             return BacklogOut(items=items, total=len(items), counts_by_reason=counts)
@@ -1680,6 +1776,7 @@ class ReceiptRepository:
             row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
             if row is None:
                 return None
+            new_status = "amended" if int(row["is_manual_edit"] or 0) else "confirmed"
             conn.execute(
                 """
                 UPDATE receipts SET
@@ -1692,8 +1789,76 @@ class ReceiptRepository:
                 (now, receipt_id),
             )
             conn.execute(
-                "UPDATE receipt_backlog SET review_status = 'confirmed', reviewed_at = ? WHERE receipt_id = ?",
-                (now, receipt_id),
+                """
+                INSERT INTO receipt_backlog (receipt_id, reason, review_status, added_at, reviewed_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(receipt_id) DO UPDATE SET
+                    review_status = excluded.review_status,
+                    reviewed_at = excluded.reviewed_at
+                """,
+                (receipt_id, str(row["review_reason"] or "manual"), new_status, now, now),
+            )
+            updated = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            return self._build_receipt_out(conn, updated)
+
+    def reject_backlog_receipt(self, receipt_id: int) -> ReceiptOut | None:
+        now = _utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            if row is None:
+                return None
+            reason = str(row["review_reason"] or "rejected")
+            conn.execute(
+                """
+                UPDATE receipts SET
+                    needs_review = 1,
+                    review_reason = ?,
+                    excluded_from_stats = 1,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (reason, now, receipt_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO receipt_backlog (receipt_id, reason, review_status, added_at, reviewed_at)
+                VALUES (?, ?, 'rejected', ?, ?)
+                ON CONFLICT(receipt_id) DO UPDATE SET
+                    review_status = 'rejected',
+                    reviewed_at = excluded.reviewed_at
+                """,
+                (receipt_id, reason, now, now),
+            )
+            updated = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            return self._build_receipt_out(conn, updated)
+
+    def reopen_backlog_receipt(self, receipt_id: int) -> ReceiptOut | None:
+        now = _utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            if row is None:
+                return None
+            reason = str(row["review_reason"] or "low_confidence")
+            conn.execute(
+                """
+                UPDATE receipts SET
+                    needs_review = 1,
+                    review_reason = ?,
+                    excluded_from_stats = 1,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (reason, now, receipt_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO receipt_backlog (receipt_id, reason, review_status, added_at, reviewed_at)
+                VALUES (?, ?, 'pending', ?, NULL)
+                ON CONFLICT(receipt_id) DO UPDATE SET
+                    review_status = 'pending',
+                    reviewed_at = NULL
+                """,
+                (receipt_id, reason, now),
             )
             updated = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
             return self._build_receipt_out(conn, updated)
@@ -1704,31 +1869,19 @@ class ReceiptRepository:
             row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
             if row is None:
                 return None
-            if missing:
-                conn.execute(
-                    """
-                    UPDATE receipts SET
-                        missing_image = 1,
-                        needs_review = 1,
-                        review_reason = 'missing_image',
-                        excluded_from_stats = 1,
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (now, receipt_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE receipts SET missing_image = 0, updated_at = ? WHERE id = ?",
-                    (now, receipt_id),
-                )
+            conn.execute(
+                "UPDATE receipts SET missing_image = ?, updated_at = ? WHERE id = ?",
+                (1 if missing else 0, now, receipt_id),
+            )
             updated = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
             return self._build_receipt_out(conn, updated)
 
-    def list_all_receipt_image_paths(self) -> list[tuple[int, str]]:
+    def list_all_receipt_image_paths(self) -> list[tuple[int, str, bool]]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT id, image_path FROM receipts ORDER BY id ASC").fetchall()
-            return [(int(r["id"]), str(r["image_path"])) for r in rows]
+            rows = conn.execute(
+                "SELECT id, image_path, missing_image FROM receipts ORDER BY id ASC"
+            ).fetchall()
+            return [(int(r["id"]), str(r["image_path"]), bool(r["missing_image"])) for r in rows]
 
     def refresh_suggested_aliases(self) -> list[SuggestedAliasOut]:
         now = _utc_now()
@@ -1760,6 +1913,25 @@ class ReceiptRepository:
                 dismissed=dismissed,
                 threshold=3,
             )
+            active_keys = {
+                (cand.store_key, cand.shorthand_norm, cand.canonical_name)
+                for cand in candidates
+            }
+            pending_rows = conn.execute(
+                "SELECT id, store_key, shorthand_norm, suggested_name FROM suggested_aliases WHERE status = 'pending'"
+            ).fetchall()
+            stale_ids = [
+                int(r["id"])
+                for r in pending_rows
+                if (str(r["store_key"] or "*"), str(r["shorthand_norm"]), str(r["suggested_name"])) not in active_keys
+            ]
+            if stale_ids:
+                placeholders = ",".join("?" for _ in stale_ids)
+                conn.execute(
+                    f"DELETE FROM suggested_aliases WHERE id IN ({placeholders})",
+                    tuple(stale_ids),
+                )
+
             for cand in candidates:
                 conn.execute(
                     """
@@ -1768,8 +1940,7 @@ class ReceiptRepository:
                         item_type, status, promoted_variant_id, variant_id, receipt_count,
                         created_at, updated_at
                     ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
-                    ON CONFLICT(shorthand_norm, suggested_name) DO UPDATE SET
-                        store_key = excluded.store_key,
+                    ON CONFLICT(store_key, shorthand_norm, suggested_name) DO UPDATE SET
                         shorthand_sample = excluded.shorthand_sample,
                         variant_id = excluded.variant_id,
                         receipt_count = excluded.receipt_count,
@@ -1822,47 +1993,94 @@ class ReceiptRepository:
         now = _utc_now()
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM suggested_aliases WHERE id = ?",
+                "SELECT * FROM suggested_aliases WHERE id = ? AND status = 'pending'",
                 (suggestion_id,),
             ).fetchone()
             if row is None:
                 return None
             store_key = str(row["store_key"] or "*")
             shorthand_sample = str(row["shorthand_sample"])
-            suggested_name = str(row["suggested_name"])
+            suggested_name = str(row["suggested_name"]).strip()
             item_type: ItemType = row["item_type"] or "other"
             variant_id = int(row["variant_id"]) if row["variant_id"] is not None else None
+            scope = store_key if item_type == "restaurant" else None
 
-        if variant_id is None:
-            variant = self.get_or_create_canonical_variant(
-                canonical_name=suggested_name,
-                item_type=item_type,
-                parent_category=None,
-                subcategory=None,
-                restaurant_scope_key=store_key if item_type == "restaurant" else None,
-                size_value=None,
-                size_unit=None,
-                embedder=embedder,
-            )
-            variant_id = variant.id
+        vec = embedder.embed([suggested_name])[0] if variant_id is None else None
+        emb_json = json.dumps(list(vec)) if vec is not None else None
+        size_value, size_unit = extract_pack_size(suggested_name)
+        norm_store_key = normalize_store_key(store_key, item_type=item_type)
+        shorthand_norm = normalize_shorthand_key(shorthand_sample)
+        if not shorthand_norm:
+            raise ValueError("shorthand_raw must contain searchable text")
 
-        alias = self.upsert_store_alias(
-            store_key=store_key,
-            shorthand_raw=shorthand_sample,
-            variant_id=variant_id,
-            source="promoted",
-            item_type=item_type,
-        )
         with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM suggested_aliases WHERE id = ? AND status = 'pending'",
+                (suggestion_id,),
+            ).fetchone()
+            if row is None:
+                return None
+
+            if variant_id is None:
+                existing_var = conn.execute(
+                    """
+                    SELECT id FROM canonical_variants
+                    WHERE LOWER(canonical_name) = LOWER(?) AND item_type = ? AND COALESCE(restaurant_scope_key, '') = COALESCE(?, '')
+                    """,
+                    (suggested_name, item_type, scope),
+                ).fetchone()
+                if existing_var is not None:
+                    variant_id = int(existing_var["id"])
+                else:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO canonical_variants (
+                            canonical_name, item_type, parent_category, subcategory,
+                            restaurant_scope_key, size_value, size_unit, embedding_model,
+                            embedding_json, created_at, updated_at
+                        ) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            suggested_name,
+                            item_type,
+                            scope,
+                            size_value,
+                            size_unit,
+                            embedder.model_name,
+                            emb_json,
+                            now,
+                            now,
+                        ),
+                    )
+                    variant_id = int(cur.lastrowid)
+
+            conn.execute(
+                """
+                INSERT INTO store_aliases (store_key, shorthand_norm, shorthand_raw, variant_id, source, created_at)
+                VALUES (?, ?, ?, ?, 'promoted', ?)
+                ON CONFLICT(store_key, shorthand_norm)
+                DO UPDATE SET shorthand_raw = excluded.shorthand_raw, variant_id = excluded.variant_id, source = excluded.source
+                """,
+                (norm_store_key, shorthand_norm, shorthand_sample.strip(), variant_id, now),
+            )
             conn.execute(
                 """
                 UPDATE suggested_aliases
                 SET status = 'promoted', promoted_variant_id = ?, variant_id = ?, updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'pending'
                 """,
                 (variant_id, variant_id, now, suggestion_id),
             )
-        return alias
+            alias_row = conn.execute(
+                """
+                SELECT a.*, v.canonical_name, v.item_type, v.parent_category, v.subcategory, v.restaurant_scope_key
+                FROM store_aliases a
+                JOIN canonical_variants v ON v.id = a.variant_id
+                WHERE a.store_key = ? AND a.shorthand_norm = ?
+                """,
+                (norm_store_key, shorthand_norm),
+            ).fetchone()
+            return _row_to_store_alias_out(alias_row)
 
     def dismiss_suggested_alias(self, suggestion_id: int) -> bool:
         now = _utc_now()

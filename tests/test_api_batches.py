@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from rana.app import create_app
 from rana.config import Settings
 from rana.providers import ProviderRegistry
-from rana.schemas import LineItem, ReceiptExtraction
+from rana.schemas import ReceiptExtraction
 from rana.storage import ReceiptRepository
 from tests.conftest import (
     StubProvider,

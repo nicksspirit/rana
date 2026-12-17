@@ -874,7 +874,11 @@ def test_merge_chunk_extractions_and_summarize_chunk_counts() -> None:
 
 
 def test_batch_pure_helpers_and_validate_media_bytes() -> None:
-    from rana.batch import classify_batch_outcome, is_ignored_batch_entry, plan_crash_outcome
+    from rana.batch import (
+        classify_batch_outcome,
+        is_ignored_batch_entry,
+        plan_crash_outcome,
+    )
     from rana.quality import NON_RECEIPT_REASON
     from rana.schemas import ReceiptOut
     from rana.storage import UnsupportedMediaError, validate_media_bytes

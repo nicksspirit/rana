@@ -386,7 +386,9 @@ class ReceiptPipeline:
         self.registry = registry
         self.embedder: EmbeddingProvider = embedder or LocalNgramEmbeddingProvider()
 
-    def _normalize_saved_receipt(self, receipt: ReceiptOut) -> ReceiptOut:
+    def _normalize_saved_receipt(
+        self, receipt: ReceiptOut, *, ocr_reran: bool = False
+    ) -> ReceiptOut:
         store_type = classify_store_type(receipt.merchant, receipt.raw_text)
         if receipt.status == "unreadable" or not receipt.line_items:
             updated = self.repo.apply_receipt_normalization(
@@ -396,7 +398,7 @@ class ReceiptPipeline:
                 normalization_error=None,
                 item_updates=(),
             )
-            return self._evaluate_and_apply_integrity(updated or receipt)
+            return self._evaluate_and_apply_integrity(updated or receipt, ocr_reran=ocr_reran)
 
         try:
             self.repo.seed_default_variants(self.embedder)
@@ -411,7 +413,7 @@ class ReceiptPipeline:
 
             updates: list[tuple[int, NormalizedItemResult]] = []
             for item in receipt.line_items:
-                if item.id is None:
+                if item.id is None or item.name_manually_edited:
                     continue
                 res = normalize_line_item(
                     item.name,
@@ -448,7 +450,7 @@ class ReceiptPipeline:
                 normalization_error=None,
                 item_updates=updates,
             )
-            return self._evaluate_and_apply_integrity(updated or receipt)
+            return self._evaluate_and_apply_integrity(updated or receipt, ocr_reran=ocr_reran)
         except Exception as exc:
             err_msg = str(exc) or exc.__class__.__name__
             failed_updates = [
@@ -469,7 +471,7 @@ class ReceiptPipeline:
                     ),
                 )
                 for item in receipt.line_items
-                if item.id is not None
+                if item.id is not None and not item.name_manually_edited
             ]
             updated = self.repo.apply_receipt_normalization(
                 receipt.id,
@@ -478,9 +480,11 @@ class ReceiptPipeline:
                 normalization_error=err_msg,
                 item_updates=failed_updates,
             )
-            return self._evaluate_and_apply_integrity(updated or receipt)
+            return self._evaluate_and_apply_integrity(updated or receipt, ocr_reran=ocr_reran)
 
-    def _evaluate_and_apply_integrity(self, receipt: ReceiptOut) -> ReceiptOut:
+    def _evaluate_and_apply_integrity(
+        self, receipt: ReceiptOut, *, ocr_reran: bool = False
+    ) -> ReceiptOut:
         candidates = self.repo.list_duplicate_candidates()
         dup_res = evaluate_duplicate_check(
             receipt.address,
@@ -524,6 +528,7 @@ class ReceiptPipeline:
             review_reason=review_dec.review_reason,
             excluded_from_stats=review_dec.excluded_from_stats,
             missing_image=missing_img,
+            ocr_reran=ocr_reran,
         )
         return updated or receipt
 
@@ -820,6 +825,7 @@ class ReceiptPipeline:
                 enrichment_error=processed.enrichment_error,
                 extraction=extraction,
                 chunks=processed.chunks,
+                ocr_total=processed.extraction.total,
             )
         except sqlite3.IntegrityError as exc:
             if (existing := self.repo.find_by_sha256(sha256)) and existing.id != receipt_id:
@@ -832,7 +838,7 @@ class ReceiptPipeline:
         if prev.image_path != image_path and self.repo.find_by_sha256(prev.image_sha256) is None:
             self.file_store.delete(prev.image_path)
         refreshed = self.repo.get(receipt_id) or updated
-        return self._normalize_saved_receipt(refreshed)
+        return self._normalize_saved_receipt(refreshed, ocr_reran=True)
 
     def reattach(
         self,
@@ -890,25 +896,33 @@ class ReceiptPipeline:
             extraction=sticky_extraction,
             chunks=target.chunks,
             expected_sha256=existing.image_sha256,
+            ocr_total=target.extraction.total,
         )
         if updated is None:
             current = self.repo.get(receipt_id)
             if current is None:
                 raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
             return current
-        return self._normalize_saved_receipt(updated)
+        return self._normalize_saved_receipt(updated, ocr_reran=True)
+
+    def reprocess_saved(self, receipt_id: int) -> ReceiptOut:
+        receipt = self.repo.get(receipt_id)
+        if receipt is None:
+            raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
+        return self._normalize_saved_receipt(receipt, ocr_reran=False)
 
     def patch_receipt(self, receipt_id: int, patch: ReceiptPatchIn) -> ReceiptOut:
         updated = self.repo.patch_receipt(receipt_id, patch, embedder=self.embedder)
         if updated is None:
             raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
         self.repo.refresh_suggested_aliases()
-        return self._evaluate_and_apply_integrity(updated)
+        return self._normalize_saved_receipt(updated, ocr_reran=False)
 
     def delete_receipt(self, receipt_id: int) -> bool:
         image_path = self.repo.delete_receipt(receipt_id)
         if image_path is None:
             return False
+        self.repo.refresh_suggested_aliases()
         if self.repo.count_receipts_with_image_path(image_path) == 0:
             self.file_store.delete(image_path)
         return True
@@ -930,10 +944,12 @@ class ReceiptPipeline:
     def check_all_images(self) -> ImageCheckOut:
         rows = self.repo.list_all_receipt_image_paths()
         missing_ids: list[int] = []
-        for rid, path in rows:
+        for rid, path, was_missing in rows:
             if not self.file_store.exists(path):
                 self.repo.flag_missing_image(rid, True)
                 missing_ids.append(rid)
+            elif was_missing:
+                self.repo.flag_missing_image(rid, False)
         return ImageCheckOut(
             checked=len(rows),
             missing_count=len(missing_ids),

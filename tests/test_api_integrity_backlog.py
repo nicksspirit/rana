@@ -230,8 +230,22 @@ def test_backlog_quarantine_approve_and_missing_image_reattach(app_factory) -> N
 
     flagged = client.get(f"/api/receipts/{rec['id']}").json()
     assert flagged["missing_image"] is True
-    assert flagged["review_reason"] == "missing_image"
-    assert flagged["excluded_from_stats"] is True
+    assert flagged["needs_review"] is False
+    assert flagged["excluded_from_stats"] is False
+
+    # Reject and re-open backlog flow
+    rejected = client.post(f"/api/backlog/{rec['id']}/reject")
+    assert rejected.status_code == 200
+    assert rejected.json()["backlog_status"] == "rejected"
+    assert rejected.json()["excluded_from_stats"] is True
+
+    reopened = client.post(f"/api/backlog/{rec['id']}/reopen")
+    assert reopened.status_code == 200
+    assert reopened.json()["backlog_status"] == "pending"
+
+    # Non-OCR reprocess succeeds even while image is missing
+    reproc = client.post(f"/api/backlog/{rec['id']}/reprocess")
+    assert reproc.status_code == 200
 
     # Re-attach a new file -> clears missing_image and re-runs full pipeline
     reattached = client.post(

@@ -25,6 +25,7 @@ def test_normalize_address_key_and_missing_cases() -> None:
     assert normalize_address_key("#4412") is None
     assert normalize_address_key("Portland, OR") is None
     assert normalize_address_key("Portland, OR 97205") is None
+    assert normalize_address_key("97205 OR") is None
     assert normalize_address_key(None) is None
     assert normalize_address_key("   ") is None
 
@@ -171,11 +172,13 @@ def test_review_routing_precedence_and_confidence() -> None:
     assert clear.needs_review is False
     assert clear.excluded_from_stats is False
 
-    # missing_image / unreadable / low_confidence take precedence over partial
+    # partial-only and missing_image bypass backlog quarantine
     d1 = evaluate_review_routing("partial", 0.9, False, "checked_clear", True)
-    assert d1.review_reason == "missing_image"
-    assert d1.excluded_from_stats is True
+    assert d1.needs_review is False
+    assert d1.review_reason is None
+    assert d1.excluded_from_stats is False
 
+    # low_confidence + partial enters backlog
     d2 = evaluate_review_routing("partial", 0.50, True, "suspected_duplicate", False)
     assert d2.review_reason == "low_confidence"
     assert d2.excluded_from_stats is True

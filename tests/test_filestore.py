@@ -243,7 +243,6 @@ def test_m1_to_m2_sqlite_migration_preserves_existing_data_and_zero_blobs(tmp_pa
             "canonical_variants",
             "store_aliases",
             "suggested_aliases",
-            "suggested_alias_receipts",
             "receipt_backlog",
         } <= tables
 

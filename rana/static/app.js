@@ -1,5 +1,6 @@
 import { OfflineCaptureQueue } from "./queue.js";
 import { autoCropReceipt } from "./autocrop.js";
+import { renderDashboardView } from "./views.js";
 
 const RECEIPTS_CACHE_KEY = "rana:receipts-cache";
 const PROVIDER_PREF_KEY = "rana:provider-pref";
@@ -94,6 +95,14 @@ const els =
         navReceiptsTab: document.getElementById("nav-receipts-tab"),
         navBacklogTab: document.getElementById("nav-backlog-tab"),
         navBacklogCount: document.getElementById("nav-backlog-count"),
+        navDashboardTab: document.getElementById("nav-dashboard-tab"),
+        dashboardSection: document.getElementById("dashboard-section"),
+        dashboardFilterForm: document.getElementById("dashboard-filter-form"),
+        dashQInput: document.getElementById("dash-q-input"),
+        dashFromInput: document.getElementById("dash-from-input"),
+        dashToInput: document.getElementById("dash-to-input"),
+        dashClearBtn: document.getElementById("dash-clear-btn"),
+        dashboardContent: document.getElementById("dashboard-content"),
         reattachFileInput: document.getElementById("reattach-file-input"),
         filterTabs: Array.from(document.querySelectorAll("#receipts-section .filter-tabs .filter-tab")),
         detailModal: document.getElementById("detail-modal"),
@@ -520,6 +529,7 @@ function renderHighlightsOverlay(layerEl, legendEl, inspectorEl, data) {
 function renderReceiptDetail(receipt) {
   detailRenderSeq += 1;
   state.activeReceiptId = receipt.id;
+  state.activeReceipt = receipt;
   els.detailTitle.textContent = receipt.merchant || `Receipt #${receipt.id}`;
   els.detailStatusBadge.className = `tag tag-${receipt.status}`;
   els.detailStatusBadge.textContent = statusLabel(receipt.status);
@@ -866,7 +876,7 @@ function renderReceiptDetail(receipt) {
   if (editToggleBtn) {
     editToggleBtn.addEventListener("click", () => {
       state.editMode = !state.editMode;
-      renderDetailModal(receipt);
+      renderReceiptDetail(receipt);
     });
   }
   const editForm = document.getElementById("receipt-edit-form");
@@ -888,14 +898,14 @@ function renderReceiptDetail(receipt) {
   if (delBtn) {
     delBtn.addEventListener("click", () => {
       state.confirmDelete = true;
-      renderDetailModal(receipt);
+      renderReceiptDetail(receipt);
     });
   }
   const delCancelBtn = document.getElementById("detail-delete-cancel-btn");
   if (delCancelBtn) {
     delCancelBtn.addEventListener("click", () => {
       state.confirmDelete = false;
-      renderDetailModal(receipt);
+      renderReceiptDetail(receipt);
     });
   }
   const delConfirmBtn = document.getElementById("detail-delete-confirm-btn");
@@ -1010,6 +1020,8 @@ function renderReceiptDetail(receipt) {
 }
 
 async function openReceiptDetail(id) {
+  state.editMode = false;
+  state.confirmDelete = false;
   const cached = state.receipts.find((r) => r.id === id);
   if (cached) {
     renderReceiptDetail(cached);
@@ -1093,6 +1105,9 @@ async function handleRetakeFile(file) {
 function closeDetailModal() {
   detailRenderSeq += 1;
   detailActionBusy = false;
+  state.editMode = false;
+  state.confirmDelete = false;
+  state.activeReceipt = null;
   els.detailModal.hidden = true;
   state.activeReceiptId = null;
 }
@@ -1194,6 +1209,23 @@ function bindEvents() {
   if (els.navBacklogTab) {
     els.navBacklogTab.addEventListener("click", () => switchView("backlog"));
   }
+  if (els.navDashboardTab) {
+    els.navDashboardTab.addEventListener("click", () => switchView("dashboard"));
+  }
+  if (els.dashboardFilterForm) {
+    els.dashboardFilterForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      void loadDashboard();
+    });
+  }
+  if (els.dashClearBtn) {
+    els.dashClearBtn.addEventListener("click", () => {
+      if (els.dashQInput) els.dashQInput.value = "";
+      if (els.dashFromInput) els.dashFromInput.value = "";
+      if (els.dashToInput) els.dashToInput.value = "";
+      void loadDashboard();
+    });
+  }
   for (const tab of els.backlogFilterTabs || []) {
     tab.addEventListener("click", () => {
       state.backlogReason = tab.dataset.backlogReason || "all";
@@ -1226,6 +1258,16 @@ function bindEvents() {
       const reprocessBtn = e.target.closest("button[data-backlog-reprocess]");
       if (reprocessBtn) {
         void reprocessBacklogReceipt(Number(reprocessBtn.dataset.backlogReprocess));
+        return;
+      }
+      const rejectBtn = e.target.closest("button[data-backlog-reject]");
+      if (rejectBtn) {
+        void rejectBacklogReceipt(Number(rejectBtn.dataset.backlogReject));
+        return;
+      }
+      const reopenBtn = e.target.closest("button[data-backlog-reopen]");
+      if (reopenBtn) {
+        void reopenBacklogReceipt(Number(reopenBtn.dataset.backlogReopen));
         return;
       }
       const inspectBtn = e.target.closest("button[data-backlog-inspect]");
@@ -1456,14 +1498,50 @@ async function init() {
 
 function switchView(view) {
   state.view = view;
+  const isReceipts = view === "receipts";
   const isBacklog = view === "backlog";
-  if (els.receiptsSection) els.receiptsSection.hidden = isBacklog;
+  const isDashboard = view === "dashboard";
+  if (els.receiptsSection) els.receiptsSection.hidden = !isReceipts;
   if (els.backlogSection) els.backlogSection.hidden = !isBacklog;
-  if (els.navReceiptsTab) els.navReceiptsTab.classList.toggle("active", !isBacklog);
+  if (els.dashboardSection) els.dashboardSection.hidden = !isDashboard;
+  if (els.navReceiptsTab) els.navReceiptsTab.classList.toggle("active", isReceipts);
   if (els.navBacklogTab) els.navBacklogTab.classList.toggle("active", isBacklog);
+  if (els.navDashboardTab) els.navDashboardTab.classList.toggle("active", isDashboard);
   if (isBacklog) {
     void loadBacklog();
     void loadAliasSuggestions();
+  } else if (isDashboard) {
+    void loadDashboard();
+  }
+}
+
+async function loadDashboard() {
+  if (!els.dashboardContent) return;
+  const params = new URLSearchParams();
+  const q = els.dashQInput?.value?.trim();
+  const dateFrom = els.dashFromInput?.value;
+  const dateTo = els.dashToInput?.value;
+  if (q) params.set("q", q);
+  if (dateFrom) params.set("date_from", dateFrom);
+  if (dateTo) params.set("date_to", dateTo);
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  try {
+    const [summaryRes, variantsRes, parentsRes, predsRes] = await Promise.all([
+      fetch(`/api/dashboard/summary${qs}`),
+      fetch(`/api/dashboard/variants${qs}`),
+      fetch(`/api/dashboard/parents${qs}`),
+      fetch(`/api/dashboard/predictions${qs}`),
+    ]);
+    if (!summaryRes.ok || !variantsRes.ok || !parentsRes.ok || !predsRes.ok) return;
+    const [summary, variants, parents, predictions] = await Promise.all([
+      summaryRes.json(),
+      variantsRes.json(),
+      parentsRes.json(),
+      predsRes.json(),
+    ]);
+    renderDashboardView(els.dashboardContent, { summary, variants, parents, predictions });
+  } catch {
+    // Ignore offline errors.
   }
 }
 
@@ -1503,11 +1581,17 @@ function renderBacklog() {
               <span>${escapeHtml(r.receipt_date || "No date")}</span>
               <span>${escapeHtml(formatMoney(r.total))}</span>
               <span class="tag tag-partial">${escapeHtml(r.review_reason || "review")}</span>
+              ${r.backlog_status === "rejected" ? '<span class="tag tag-unreadable">rejected</span>' : ""}
             </div>
           </div>
           <div class="queue-actions">
-            <button class="btn btn-primary btn-sm" type="button" data-backlog-approve="${r.id}">Approve</button>
-            <button class="btn btn-secondary btn-sm" type="button" data-backlog-reprocess="${r.id}">Reprocess</button>
+            ${
+              r.backlog_status === "rejected"
+                ? `<button class="btn btn-secondary btn-sm" type="button" data-backlog-reopen="${r.id}">Re-open</button>`
+                : `<button class="btn btn-primary btn-sm" type="button" data-backlog-approve="${r.id}">Approve</button>
+                   <button class="btn btn-secondary btn-sm" type="button" data-backlog-reprocess="${r.id}">Reprocess</button>
+                   <button class="btn btn-ghost btn-sm" type="button" data-backlog-reject="${r.id}">Reject</button>`
+            }
             <button class="btn btn-ghost btn-sm" type="button" data-backlog-inspect="${r.id}">Inspect/Fix</button>
           </div>
         </div>
@@ -1572,6 +1656,22 @@ async function reprocessBacklogReceipt(receiptId) {
   }
 }
 
+async function rejectBacklogReceipt(receiptId) {
+  const res = await fetch(`/api/backlog/${receiptId}/reject`, { method: "POST" });
+  if (res.ok) {
+    showToast(`Receipt #${receiptId} rejected`, "ok");
+    await Promise.all([loadBacklog(), refreshReceipts()]);
+  }
+}
+
+async function reopenBacklogReceipt(receiptId) {
+  const res = await fetch(`/api/backlog/${receiptId}/reopen`, { method: "POST" });
+  if (res.ok) {
+    showToast(`Receipt #${receiptId} re-opened`, "ok");
+    await Promise.all([loadBacklog(), refreshReceipts()]);
+  }
+}
+
 async function checkMissingImages() {
   const res = await fetch("/api/receipts/check-images", { method: "POST" });
   if (res.ok) {
@@ -1598,21 +1698,41 @@ async function dismissAliasSuggestion(id) {
 
 async function saveReceiptEdits(receiptId) {
   const parseNum = (v) => (v === "" ? null : Number(v));
-  const itemRows = Array.from(document.querySelectorAll("#receipt-edit-form .edit-item-row")).map((row) => ({
-    id: row.dataset.editItemId ? Number(row.dataset.editItemId) : null,
-    position: Number(row.dataset.editItemPos || 0),
-    name: row.querySelector(".edit-item-name")?.value || "",
-    price: parseNum(row.querySelector(".edit-item-price")?.value ?? ""),
-  }));
-  const payload = {
-    merchant: document.getElementById("edit-merchant")?.value || null,
-    receipt_date: document.getElementById("edit-date")?.value || null,
-    address: document.getElementById("edit-address")?.value || null,
-    subtotal: parseNum(document.getElementById("edit-subtotal")?.value ?? ""),
-    tax: parseNum(document.getElementById("edit-tax")?.value ?? ""),
-    total: parseNum(document.getElementById("edit-total")?.value ?? ""),
-    line_items: itemRows,
+  const orig = state.activeReceipt || {};
+  const payload = {};
+  const checkField = (key, newVal) => {
+    const oldVal = orig[key] ?? null;
+    if (newVal !== oldVal) payload[key] = newVal;
   };
+  checkField("merchant", document.getElementById("edit-merchant")?.value || null);
+  checkField("receipt_date", document.getElementById("edit-date")?.value || null);
+  checkField("address", document.getElementById("edit-address")?.value || null);
+  checkField("subtotal", parseNum(document.getElementById("edit-subtotal")?.value ?? ""));
+  checkField("tax", parseNum(document.getElementById("edit-tax")?.value ?? ""));
+  checkField("total", parseNum(document.getElementById("edit-total")?.value ?? ""));
+
+  const origItems = Array.isArray(orig.line_items) ? orig.line_items : [];
+  const changedItems = [];
+  for (const row of document.querySelectorAll("#receipt-edit-form .edit-item-row")) {
+    const id = row.dataset.editItemId ? Number(row.dataset.editItemId) : null;
+    const position = Number(row.dataset.editItemPos || 0);
+    const name = row.querySelector(".edit-item-name")?.value || "";
+    const price = parseNum(row.querySelector(".edit-item-price")?.value ?? "");
+    const origItem = origItems.find((it) => (id !== null ? it.id === id : it.position === position));
+    const itemPatch = { id, position };
+    let itemChanged = false;
+    if (!origItem || name !== origItem.name) {
+      itemPatch.name = name;
+      itemChanged = true;
+    }
+    if (!origItem || price !== (origItem.price ?? null)) {
+      itemPatch.price = price;
+      itemChanged = true;
+    }
+    if (itemChanged) changedItems.push(itemPatch);
+  }
+  if (changedItems.length) payload.line_items = changedItems;
+
   const res = await fetch(`/api/receipts/${receiptId}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
@@ -1622,7 +1742,7 @@ async function saveReceiptEdits(receiptId) {
     const updated = await res.json();
     state.editMode = false;
     showToast("Saved sticky edits", "ok");
-    renderDetailModal(updated);
+    renderReceiptDetail(updated);
     await Promise.all([refreshReceipts(), loadBacklog(), loadAliasSuggestions()]);
   }
 }
@@ -1652,7 +1772,7 @@ async function resolveDuplicateAction(receiptId, action) {
       showToast(`Deleted duplicate receipt #${receiptId}`, "ok");
     } else {
       showToast("Kept both receipts", "ok");
-      renderDetailModal(data);
+      renderReceiptDetail(data);
     }
     await Promise.all([refreshReceipts(), loadBacklog()]);
   }
@@ -1668,7 +1788,7 @@ async function reattachReceiptFile(receiptId, file) {
   if (res.ok) {
     const updated = await res.json();
     showToast("File re-attached & reprocessed", "ok");
-    renderDetailModal(updated);
+    renderReceiptDetail(updated);
     await Promise.all([refreshReceipts(), loadBacklog()]);
   } else {
     const err = await res.json().catch(() => null);

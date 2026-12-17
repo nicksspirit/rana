@@ -14,17 +14,41 @@ router = APIRouter()
 @router.get("/api/backlog", response_model=BacklogOut)
 def list_backlog(
     reason: str | None = Query(default=None),
+    review_status: str | None = Query(default=None),
     repo: ReceiptRepository = Depends(get_repo),
 ) -> BacklogOut:
-    return repo.list_backlog(reason=reason)
+    return repo.list_backlog(reason=reason, review_status=review_status)
 
 
 @router.post("/api/backlog/{receipt_id}/approve", response_model=ReceiptOut)
-def approve_backlog_receipt(
+async def approve_backlog_receipt(
+    receipt_id: int,
+    repo: ReceiptRepository = Depends(get_repo),
+    pipe: ReceiptPipeline = Depends(get_pipeline),
+) -> ReceiptOut:
+    updated = repo.approve_backlog_receipt(receipt_id)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Receipt {receipt_id} not found")
+    return await run_in_threadpool(pipe.reprocess_saved, receipt_id)
+
+
+@router.post("/api/backlog/{receipt_id}/reject", response_model=ReceiptOut)
+def reject_backlog_receipt(
     receipt_id: int,
     repo: ReceiptRepository = Depends(get_repo),
 ) -> ReceiptOut:
-    updated = repo.approve_backlog_receipt(receipt_id)
+    updated = repo.reject_backlog_receipt(receipt_id)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Receipt {receipt_id} not found")
+    return updated
+
+
+@router.post("/api/backlog/{receipt_id}/reopen", response_model=ReceiptOut)
+def reopen_backlog_receipt(
+    receipt_id: int,
+    repo: ReceiptRepository = Depends(get_repo),
+) -> ReceiptOut:
+    updated = repo.reopen_backlog_receipt(receipt_id)
     if updated is None:
         raise HTTPException(status_code=404, detail=f"Receipt {receipt_id} not found")
     return updated
@@ -34,9 +58,12 @@ def approve_backlog_receipt(
 async def reprocess_backlog_receipt(
     receipt_id: int,
     provider: str | None = None,
+    re_ocr: bool = Query(default=False),
     pipe: ReceiptPipeline = Depends(get_pipeline),
 ) -> ReceiptOut:
     try:
-        return await run_in_threadpool(pipe.enrich, receipt_id, provider=provider)
+        if re_ocr:
+            return await run_in_threadpool(pipe.enrich, receipt_id, provider=provider)
+        return await run_in_threadpool(pipe.reprocess_saved, receipt_id)
     except ReceiptNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

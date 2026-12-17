@@ -6,7 +6,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-
 ReceiptStatus = Literal["ok", "unreadable", "partial"]
 HighlightKind = Literal["merchant", "address", "date", "item", "tax", "total", "text"]
 BatchStatus = Literal["queued", "running", "completed", "completed_with_errors", "failed"]
@@ -145,6 +144,8 @@ class ReceiptOut(BaseModel):
     ocr_confidence: float | None = None
     needs_review: bool = False
     review_reason: str | None = None
+    backlog_status: Literal["pending", "confirmed", "amended", "rejected"] | None = None
+    backlog_added_at: str | None = None
     excluded_from_stats: bool = False
     duplicate_status: DuplicateStatus = "checked_clear"
     duplicate_of_receipt_id: int | None = None

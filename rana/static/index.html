@@ -31,6 +31,7 @@
         <button id="nav-backlog-tab" class="nav-tab" type="button" data-view="backlog">
           Backlog <span id="nav-backlog-count" class="nav-count" hidden>0</span>
         </button>
+        <button id="nav-dashboard-tab" class="nav-tab" type="button" data-view="dashboard">Dashboard</button>
       </nav>
 
       <div class="topbar-controls">
@@ -187,11 +188,28 @@
         <button class="filter-tab" type="button" data-backlog-reason="suspected_duplicate" role="tab" aria-selected="false">Duplicates</button>
         <button class="filter-tab" type="button" data-backlog-reason="missing_image" role="tab" aria-selected="false">Missing image</button>
         <button class="filter-tab" type="button" data-backlog-reason="unreadable" role="tab" aria-selected="false">Unreadable</button>
-        <button class="filter-tab" type="button" data-backlog-reason="partial" role="tab" aria-selected="false">Partial</button>
       </div>
 
       <div id="backlog-list" class="ledger-list"></div>
       <p id="backlog-empty" class="empty-state" hidden>Backlog is clear</p>
+    </section>
+
+    <section class="sheet ledger-section" id="dashboard-section" aria-labelledby="dashboard-heading" hidden>
+      <div class="section-header">
+        <div class="section-header-left">
+          <h2 id="dashboard-heading" class="section-title">Dashboard &amp; Price Analytics</h2>
+        </div>
+      </div>
+
+      <form id="dashboard-filter-form" class="dashboard-filters">
+        <input id="dash-q-input" class="input-control" type="search" placeholder="Search items, variants, or stores..." aria-label="Search items">
+        <input id="dash-from-input" class="input-control" type="date" aria-label="From date">
+        <input id="dash-to-input" class="input-control" type="date" aria-label="To date">
+        <button class="btn btn-primary btn-sm" type="submit">Apply</button>
+        <button id="dash-clear-btn" class="btn btn-ghost btn-sm" type="button">Clear</button>
+      </form>
+
+      <div id="dashboard-content"></div>
     </section>
   </main>
 

@@ -132,6 +132,8 @@ def normalize_address_key(address: str | None) -> str | None:
         return None
     # Reject bare "12345" or "97205 OR" style zip/state fragments
     rest = tokens[1:]
+    if len(tokens) == 2 and len(tokens[0]) == 5 and len(tokens[1]) == 2 and tokens[1].isalpha():
+        return None
     if not any(re.search(r"[a-z]{2,}", t) for t in rest):
         return None
     norm_tokens = [_STREET_ABBREVS.get(t, t) for t in tokens]
@@ -277,18 +279,27 @@ def apply_sticky_edits(
             manual_it = edited_by_pos.get(pos)
             fresh_it = fresh_items[pos] if pos < len(fresh_items) else None
             if manual_it is not None and fresh_it is not None:
-                merged_items.append(
-                    fresh_it.model_copy(
-                        update={
-                            "name": manual_it.name if manual_it.name_manually_edited else fresh_it.name,
-                            "ocr_name": fresh_it.name,
-                            "name_manually_edited": manual_it.name_manually_edited,
-                            "price": manual_it.price if manual_it.price_manually_edited else fresh_it.price,
-                            "ocr_price": fresh_it.price,
-                            "price_manually_edited": manual_it.price_manually_edited,
+                item_updates: dict[str, Any] = {
+                    "name": manual_it.name if manual_it.name_manually_edited else fresh_it.name,
+                    "ocr_name": fresh_it.name,
+                    "name_manually_edited": manual_it.name_manually_edited,
+                    "price": manual_it.price if manual_it.price_manually_edited else fresh_it.price,
+                    "ocr_price": fresh_it.price,
+                    "price_manually_edited": manual_it.price_manually_edited,
+                }
+                if manual_it.name_manually_edited:
+                    item_updates.update(
+                        {
+                            "variant_id": manual_it.variant_id,
+                            "canonical_name": manual_it.canonical_name,
+                            "item_type": manual_it.item_type,
+                            "normalization_status": manual_it.normalization_status,
+                            "parent_category": manual_it.parent_category,
+                            "subcategory": manual_it.subcategory,
+                            "restaurant_scope_key": manual_it.restaurant_scope_key,
                         }
                     )
-                )
+                merged_items.append(fresh_it.model_copy(update=item_updates))
             elif manual_it is not None:
                 merged_items.append(manual_it.model_copy(update={"position": pos}))
             elif fresh_it is not None:
@@ -367,12 +378,10 @@ def evaluate_review_routing(
     confidence: float | None,
     totals_mismatch: bool,
     duplicate_status: str,
-    missing_image: bool,
+    missing_image: bool = False,
     *,
     confidence_threshold: float = 0.75,
 ) -> ReviewDecision:
-    if missing_image:
-        return ReviewDecision(needs_review=True, review_reason="missing_image", excluded_from_stats=True)
     if status == "unreadable":
         return ReviewDecision(needs_review=True, review_reason="unreadable", excluded_from_stats=True)
     if confidence is not None and confidence < confidence_threshold:
@@ -381,6 +390,4 @@ def evaluate_review_routing(
         return ReviewDecision(needs_review=True, review_reason="totals_mismatch", excluded_from_stats=True)
     if duplicate_status == "suspected_duplicate":
         return ReviewDecision(needs_review=True, review_reason="suspected_duplicate", excluded_from_stats=True)
-    if status == "partial":
-        return ReviewDecision(needs_review=True, review_reason="partial", excluded_from_stats=True)
     return ReviewDecision(needs_review=False, review_reason=None, excluded_from_stats=False)

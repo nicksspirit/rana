@@ -13,7 +13,7 @@ from rana.deps import AppContainer
 from rana.filestore import FileStore, build_file_store
 from rana.pipeline import ReceiptPipeline
 from rana.providers import ProviderRegistry
-from rana.routers import aliases, backlog, batches, receipts, system
+from rana.routers import aliases, backlog, batches, dashboard, receipts, system
 from rana.storage import ReceiptRepository
 
 
@@ -58,6 +58,7 @@ def create_app(
     app.include_router(backlog.router)
     app.include_router(batches.router)
     app.include_router(aliases.router)
+    app.include_router(dashboard.router)
 
     static_dir = Path(__file__).resolve().parent / "static"
     if static_dir.is_dir():

@@ -10,7 +10,7 @@ from pydantic_ai.models.test import TestModel
 
 from rana.app import create_app
 from rana.config import Settings
-from rana.providers import MistralOcrProvider, ProviderRegistry, build_receipt_agent
+from rana.providers import MistralOcrProvider, build_receipt_agent
 from rana.schemas import LineItem, ReceiptExtraction
 from tests.conftest import StubProvider, make_readable_image
 

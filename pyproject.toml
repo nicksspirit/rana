@@ -12,6 +12,7 @@ dependencies = [
     "pillow>=11",
     "python-multipart",
     "python-dotenv",
+    "environs>=14",
     "httpx",
     "ollama>=0.6.5",
     "mistralai>=3.12",
@@ -35,3 +36,9 @@ include = ["rana*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+
+[tool.ruff]
+line-length = 90
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
