@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from rana.chunking import dedupe_chunk_items
-from rana.parser import parse_receipt_text
+import pytest
+
+from rana.chunking import dedupe_chunk_items, should_chunk
+from rana.parser import _extract_merchant, _stdlib_osa_distance, classify_priced_line, osa_distance, parse_receipt_text
 from rana.pipeline import build_highlight_boxes, merge_chunk_extractions
 from rana.schemas import ChunkRecord, LineItem, ReceiptExtraction, ReceiptOut, as_number
 from tests.conftest import StubProvider, make_blank_image, make_readable_image
@@ -291,3 +293,111 @@ def test_extract_merchant_costco_wholesale_chick_fil_a_and_generic_wholesale() -
 
     generic = parse_receipt_text("ACME WHOLESALE FOODS\nMILK 3.99\nTOTAL 3.99")
     assert generic.merchant == "ACME WHOLESALE FOODS"
+
+
+@pytest.mark.parametrize("dist_fn", [osa_distance, _stdlib_osa_distance])
+@pytest.mark.parametrize(
+    ("label", "raw_line", "after_subtotal", "expected"),
+    [
+        ("Sub. Totah", "Sub. Totah 21.92", False, "subtotal"),
+        ("Sub. Tatah", "Sub. Tatah 21.92", False, "subtotal"),
+        ("Sub-T0ta1", "Sub-T0ta1 21.92", False, "subtotal"),
+        ("Tota Fie", "Tota Fie 21.92", True, "total"),
+        ("Tota Fie", "Tota Fie 21.92", False, "total"),
+        ("Tota", "Tota 21.92", True, "total"),
+        ("Tota", "Tota 21.92", False, "total"),
+        ("Totah", "Totah 21.92", False, "total"),
+        ("ax", "ax 0.00", True, "tax"),
+        ("ax", "ax 0.00", False, "skip"),
+        ("Rastercard:", "Rastercard: 21.92", True, "tender"),
+        ("V1sa", "V1sa 251.63", True, "tender"),
+        ("AM0UNT:", "AM0UNT: $251.63", True, "fallback_total"),
+        ("Tota Savngs", "Tota Savngs 3.50", True, "skip"),
+    ],
+)
+def test_classify_priced_line_live_ocr_typos(dist_fn, label: str, raw_line: str, after_subtotal: bool, expected: str) -> None:
+    assert classify_priced_line(label, raw_line, after_subtotal=after_subtotal, dist_fn=dist_fn) == expected
+
+
+@pytest.mark.parametrize("dist_fn", [osa_distance, _stdlib_osa_distance])
+@pytest.mark.parametrize(
+    ("label", "raw_line", "after_subtotal", "expected"),
+    [
+        ("POTATO", "POTATO 2.99", False, "item"),
+        ("TATERS", "TATERS 3.49", False, "item"),
+        ("TOMATO", "TOMATO 1.99", False, "item"),
+        ("TORTA", "TORTA 8.99", False, "item"),
+        ("TOAST", "TOAST 3.50", False, "item"),
+        ("TOFU", "TOFU 2.49", False, "item"),
+        ("TUNA", "TUNA 1.99", False, "item"),
+        ("TAMAL", "TAMAL 3.99", False, "item"),
+        ("WAX PAPER", "WAX PAPER 4.99", False, "item"),
+        ("AXE SPRAY", "AXE SPRAY 5.99", False, "item"),
+        ("FLAX SEED", "FLAX SEED 4.49", False, "item"),
+        ("MAXI PAD", "MAXI PAD 6.99", False, "item"),
+        ("CASHEWS", "CASHEWS 6.99", False, "item"),
+        ("CARDIGAN", "CARDIGAN 12.60", False, "item"),
+        ("CARDAMOM", "CARDAMOM 5.99", False, "item"),
+        ("CUSTARD", "CUSTARD 4.29", False, "item"),
+        ("MASTER LOCK", "MASTER LOCK 9.99", False, "item"),
+        ("SUBWAY SANDWICH", "SUBWAY SANDWICH 8.99", False, "item"),
+        ("SUB ROLL", "SUB ROLL 3.49", False, "item"),
+        ("SUB TOAST", "SUB TOAST 5.99", False, "item"),
+        ("MOUNT", "MOUNT 19.99", False, "item"),
+        ("VALANCE", "VALANCE 14.99", False, "item"),
+        ("COCONUT SHAVINGS", "COCONUT SHAVINGS 3.99", False, "item"),
+        ("EASTER CARD", "EASTER CARD 3.99", False, "skip"),
+        ("TOTAL CEREAL", "TOTAL CEREAL 5.49", False, "skip"),
+    ],
+)
+def test_classify_priced_line_lookalike_negatives(dist_fn, label: str, raw_line: str, after_subtotal: bool, expected: str) -> None:
+    assert classify_priced_line(label, raw_line, after_subtotal=after_subtotal, dist_fn=dist_fn) == expected
+
+
+def test_parse_receipt_text_end_to_end_chick_fil_a() -> None:
+    text = (
+        "Welcome to Chick-i X05\n"
+        "SPICY DELUXE 11.49\n"
+        "WAFFLE FRIES 5.29\n"
+        "LEMONADE 5.14\n"
+        "Sub. Tatah 21.92\n"
+        "ax 0.00\n"
+        "Tota 21.92\n"
+        "Rastercard: 21.92\n"
+        "Visit-chick-f1l=a.com/Forgoi2Scan"
+    )
+    ext = parse_receipt_text(text)
+    assert ext.merchant == "CHICK-FIL-A"
+    assert ext.subtotal == 21.92
+    assert ext.tax == 0.0
+    assert ext.total == 21.92
+    assert [i.name for i in ext.line_items] == ["SPICY DELUXE", "WAFFLE FRIES", "LEMONADE"]
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "KFC",
+        "CINCO DE MAYO",
+        "WALL ART STUDIO",
+        "JOE'S DINER",
+        "FOUR SEASONS",
+        "CHICKEN HUT",
+        "ACME WHOLESALE FOODS",
+    ],
+)
+def test_extract_merchant_preserves_local_stores_verbatim(header: str) -> None:
+    assert _extract_merchant([header, "ITEM 1.00", "TOTAL 1.00"]) == header
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "expected"),
+    [
+        (615, 1623, False),
+        (600, 1800, True),
+        (610, 1872, True),
+        (600, 2147, True),
+    ],
+)
+def test_should_chunk_thresholds(width: int, height: int, expected: bool) -> None:
+    assert should_chunk(width, height) is expected

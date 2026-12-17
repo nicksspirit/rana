@@ -21,7 +21,7 @@ class ImageChunk:
 def should_chunk(
     width: int,
     height: int,
-    height_threshold: int = 1500,
+    height_threshold: int = 1700,
     aspect_threshold: float = 2.2,
 ) -> bool:
     if width <= 0 or height <= 0:
@@ -63,7 +63,7 @@ def slice_receipt_image(
     image_bytes: bytes,
     *,
     mime_type: str = "image/png",
-    height_threshold: int = 1500,
+    height_threshold: int = 1700,
     aspect_threshold: float = 2.2,
     target_height: int = 950,
     overlap: int = 140,

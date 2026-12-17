@@ -162,7 +162,7 @@ def app_factory(tmp_path: Path):
         default_provider: str = "ocria-nano",
         enrichment_enabled: bool = False,
         provider_timeout_s: float = 30.0,
-        long_receipt_height_px: int = 1500,
+        long_receipt_height_px: int = 1700,
         long_receipt_aspect_ratio: float = 2.3,
         chunk_target_height_px: int = 950,
         chunk_overlap_px: int = 140,

@@ -21,7 +21,7 @@ class Settings:
     provider: str = "ocria-nano"
     enrichment_enabled: bool = False
     provider_timeout_s: float = 30.0
-    long_receipt_height_px: int = 1500
+    long_receipt_height_px: int = 1700
     long_receipt_aspect_ratio: float = 2.2
     chunk_target_height_px: int = 950
     chunk_overlap_px: int = 140
@@ -38,7 +38,7 @@ def load_settings() -> Settings:
         provider=os.getenv("RANA_PROVIDER", "ocria-nano"),
         enrichment_enabled=_env_bool("RANA_ENRICHMENT_ENABLED", False),
         provider_timeout_s=float(os.getenv("RANA_PROVIDER_TIMEOUT_S", "30.0")),
-        long_receipt_height_px=int(os.getenv("RANA_LONG_RECEIPT_PX", "1500")),
+        long_receipt_height_px=int(os.getenv("RANA_LONG_RECEIPT_PX", "1700")),
         long_receipt_aspect_ratio=float(os.getenv("RANA_LONG_RECEIPT_RATIO", "2.2")),
         chunk_target_height_px=int(os.getenv("RANA_CHUNK_TARGET_HEIGHT_PX", "950")),
         chunk_overlap_px=int(os.getenv("RANA_CHUNK_OVERLAP_PX", "140")),

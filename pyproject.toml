@@ -15,6 +15,7 @@ dependencies = [
     "httpx",
     "ollama>=0.6.5",
     "mistralai>=3.12",
+    "rapidfuzz>=3.14,<4",
 ]
 
 [project.optional-dependencies]
