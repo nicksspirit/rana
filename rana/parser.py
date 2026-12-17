@@ -427,6 +427,26 @@ def _parse_amount(raw: str) -> float:
     return -abs(val) if negative and val != 0 else val
 
 
+def _is_merchant_candidate(cleaned: str) -> bool:
+    if not cleaned or len(cleaned) < 3:
+        return False
+    if re.match(
+        r"^(?:store|reg|tel|main|rx|ph|phone|fax|date|time|owner|operator|server|check|order|www|http)\b",
+        cleaned,
+        re.IGNORECASE,
+    ):
+        return False
+    if (
+        _STREET_SUFFIX_RE.search(cleaned)
+        or _is_city_state_line(cleaned)
+        or _DATE_RE.search(cleaned)
+        or _PRICE_AT_END_RE.search(cleaned)
+        or re.search(r"#\s*\d+\s*$", cleaned)
+    ):
+        return False
+    return bool(re.search(r"[A-Za-z]{2,}", cleaned) and not re.match(r"^[\d\s\-().]+$", cleaned))
+
+
 def _extract_merchant(lines: list[str], dist_fn: DistanceFn = osa_distance) -> str | None:
     tokenized_lines = [_normalize_label(ln)[0] for ln in lines]
 
@@ -465,18 +485,29 @@ def _extract_merchant(lines: list[str], dist_fn: DistanceFn = osa_distance) -> s
                     ):
                         return spec.canonical
 
-    # Pass 4: Local store fallback
+    # Pass 4: Local store fallback (prefer multi-word line above address over single-word logo fragment)
+    first: str | None = None
     for line in lines[:6]:
         cleaned = line.strip(" *#-=_.")
-        if not cleaned or len(cleaned) < 3:
-            continue
-        if re.match(r"^(?:store|reg|tel|main|rx|ph|phone|fax|date|time)\b", cleaned, re.IGNORECASE):
-            continue
-        if _STREET_SUFFIX_RE.search(cleaned) or _DATE_RE.search(cleaned):
-            continue
-        if re.search(r"[A-Za-z]{2,}", cleaned) and not re.match(r"^[\d\s\-().]+$", cleaned):
-            return cleaned
-    return None
+        if _is_merchant_candidate(cleaned):
+            first = cleaned
+            break
+    if first is None:
+        return None
+
+    addr_idx: int | None = None
+    for idx, ln in enumerate(lines[:10]):
+        if (re.search(r"\b\d{1,6}\s+.+", ln) and _STREET_SUFFIX_RE.search(ln)) or (
+            idx + 1 < len(lines) and _looks_like_street_line(ln) and _is_city_state_line(lines[idx + 1])
+        ):
+            addr_idx = idx
+            break
+
+    if len(first.split()) == 1 and addr_idx is not None and 1 <= addr_idx <= 8:
+        above = lines[addr_idx - 1].strip(" *#-=_.")
+        if _is_merchant_candidate(above) and len(above.split()) >= 2:
+            return above
+    return first
 
 
 def _is_city_state_line(line: str) -> bool:

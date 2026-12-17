@@ -426,6 +426,34 @@ def test_extract_merchant_preserves_local_stores_verbatim(header: str) -> None:
     assert _extract_merchant([header, "ITEM 1.00", "TOTAL 1.00"]) == header
 
 
+def test_extract_merchant_prefers_multi_word_line_above_address_over_logo_fragment() -> None:
+    lines = [
+        "little",
+        "bic",
+        "burgen",
+        "jera",
+        "little big burger",
+        "12345 sw horizon blvd #41",
+        "beaverton, or 97007",
+    ]
+    assert _extract_merchant(lines) == "little big burger"
+
+
+def test_extract_merchant_keeps_multi_word_top_header_with_non_latin_above_address() -> None:
+    lines = [
+        "CAM Asia Supermarket",
+        "克城华欣超市",
+        "21200 Miles Rd.",
+        "North Randall, OH 44128",
+    ]
+    assert _extract_merchant(lines) == "CAM Asia Supermarket"
+
+
+def test_extract_merchant_ignores_store_number_line_above_address() -> None:
+    lines = ["BOBA", "Store #12", "100 Main St"]
+    assert _extract_merchant(lines) == "BOBA"
+
+
 @pytest.mark.parametrize(
     ("width", "height", "expected"),
     [
