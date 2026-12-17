@@ -11,6 +11,7 @@ from rana.normalize import (
     flatten_hierarchy,
     normalize_line_item,
     normalize_shorthand_key,
+    normalize_store_key,
     parse_hierarchy_path,
 )
 
@@ -190,3 +191,97 @@ def test_restaurant_location_isolation_vs_grocery_sharing() -> None:
     assert hit_b.variant_id != 101
     assert hit_b.restaurant_scope_key == scope_b
     assert hit_b.parent_category == "Burger"
+
+
+def test_black_without_berry_stays_unknown() -> None:
+    embedder = LocalNgramEmbeddingProvider()
+    catalog, aliases = _build_seed_catalog(embedder)
+    for raw in ("BLACK BEANS", "BLACK PEPPER", "BLACK TEA"):
+        res = normalize_line_item(
+            raw,
+            item_type="grocery",
+            store_key="winco",
+            restaurant_scope_key=None,
+            catalog=catalog,
+            store_aliases=aliases,
+            embedder=embedder,
+        )
+        assert res.normalization_status == "unknown", f"Expected unknown for {raw}, got {res}"
+        assert res.canonical_name is None
+
+
+def test_size_presence_parity_and_extended_units() -> None:
+    embedder = LocalNgramEmbeddingProvider()
+    catalog, _ = _build_seed_catalog(embedder)
+
+    assert extract_pack_size("ORG MLK 1QT") == (1.0, "qt")
+    assert extract_pack_size("ORG MLK 2 PINTS") == (2.0, "pt")
+    assert extract_pack_size("ORG MLK 2 GALLONS") == (2.0, "gal")
+    assert extract_pack_size("CHKN 3 LBS") == (3.0, "lb")
+
+    # Unsized or different-unit item MUST NOT collapse onto 1-gallon organic milk
+    for raw in ("ORG MLK", "ORG MLK 1QT", "ORG MLK 2 GALLONS"):
+        res = normalize_line_item(
+            raw,
+            item_type="grocery",
+            store_key="winco",
+            restaurant_scope_key=None,
+            catalog=catalog,
+            store_aliases={},
+            embedder=embedder,
+        )
+        assert res.canonical_name != "1-gallon organic milk", f"{raw} collapsed onto 1-gallon organic milk"
+
+
+def test_restaurant_menu_word_boundary_and_size_distinction() -> None:
+    embedder = LocalNgramEmbeddingProvider()
+    scope = compute_restaurant_scope_key("Corner Cafe", "100 Main St")
+
+    platter = normalize_line_item(
+        "CHICKEN PLATTER",
+        item_type="restaurant",
+        store_key=scope,
+        restaurant_scope_key=scope,
+        catalog=[],
+        store_aliases={},
+        embedder=embedder,
+    )
+    assert platter.normalization_status == "unknown"
+    assert platter.canonical_name is None
+
+    latte_12 = normalize_line_item(
+        "12OZ LATTE",
+        item_type="restaurant",
+        store_key=scope,
+        restaurant_scope_key=scope,
+        catalog=[],
+        store_aliases={},
+        embedder=embedder,
+    )
+    latte_16 = normalize_line_item(
+        "16OZ LATTE",
+        item_type="restaurant",
+        store_key=scope,
+        restaurant_scope_key=scope,
+        catalog=[],
+        store_aliases={},
+        embedder=embedder,
+    )
+    assert latte_12.canonical_name == "12 oz latte"
+    assert latte_16.canonical_name == "16 oz latte"
+    assert latte_12.canonical_name != latte_16.canonical_name
+
+
+def test_store_type_classification_word_boundaries_and_normalize_store_key() -> None:
+    assert classify_store_type("SEPHORA") == "other"
+    assert classify_store_type("PHOTO LAB") == "other"
+    assert classify_store_type("MOBILE PHONE") == "other"
+    assert classify_store_type("MARCO'S PIZZA") == "restaurant"
+    assert classify_store_type("PHO OREGON") == "restaurant"
+    assert classify_store_type("ARCO AMPM") == "other"
+
+    assert normalize_store_key("Safeway #1234", item_type="grocery") == "safeway"
+    assert normalize_store_key("*", item_type="grocery") == "*"
+    assert normalize_store_key("Little Big Burger | 122 NW 10th Ave", item_type="restaurant") == (
+        "little big burger|122 nw 10th ave"
+    )

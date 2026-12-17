@@ -125,18 +125,18 @@ def test_grocery_cross_store_sharing_vs_restaurant_location_isolation(app_factor
 
 def test_store_alias_crud_and_two_level_flattening(app_factory) -> None:
     ext = ReceiptExtraction(
-        raw_text="TRADER JOES\nTJ MANDARIN CHKN 5.49\nTOTAL 5.49",
-        merchant="Trader Joe's",
+        raw_text="SAFEWAY #1234\nTJ 4412 5.49\nTOTAL 5.49",
+        merchant="Safeway #1234",
         total=5.49,
-        line_items=[LineItem(name="TJ MANDARIN CHKN", price=5.49)],
+        line_items=[LineItem(name="TJ 4412", price=5.49)],
     )
     client, _, _ = app_factory(providers={"ocria-nano": StubProvider(result=ext)})
 
     created_alias = client.post(
         "/api/aliases",
         json={
-            "store_key": "trader joe s",
-            "shorthand_raw": "TJ MANDARIN CHKN",
+            "store_key": "Safeway #9999",
+            "shorthand_raw": "TJ 4412",
             "canonical_name": "mandarin orange chicken",
             "item_type": "grocery",
             "hierarchy_levels": ["Frozen", "Entrees", "Asian", "Chicken"],
@@ -144,6 +144,7 @@ def test_store_alias_crud_and_two_level_flattening(app_factory) -> None:
     )
     assert created_alias.status_code == 201
     alias_data = created_alias.json()
+    assert alias_data["store_key"] == "safeway"
     assert alias_data["parent_category"] == "Frozen"
     assert alias_data["subcategory"] == "Chicken"
 
@@ -184,3 +185,60 @@ def test_normalization_failure_preserves_ocr_receipt_and_flags_failure(app_facto
     assert len(body["line_items"]) == 1
     assert body["line_items"][0]["name"] == "ARTISAN KOMBUCHA 16OZ"
     assert body["line_items"][0]["normalization_status"] == "failed"
+
+
+def test_other_store_and_restaurant_validation_and_size_distinction_api(app_factory) -> None:
+    ext_other = ReceiptExtraction(
+        raw_text="SEPHORA\nLIP BALM 12.00\nTOTAL 12.00",
+        merchant="Sephora",
+        total=12.00,
+        line_items=[LineItem(name="LIP BALM", price=12.00)],
+    )
+    ext_cafe = ReceiptExtraction(
+        raw_text="CORNER CAFE\n12OZ LATTE 4.50\n16OZ LATTE 5.25\nCHICKEN PLATTER 14.00\nTOTAL 23.75",
+        merchant="Corner Cafe",
+        address="100 Main St",
+        total=23.75,
+        line_items=[
+            LineItem(name="12OZ LATTE", price=4.50),
+            LineItem(name="16OZ LATTE", price=5.25),
+            LineItem(name="CHICKEN PLATTER", price=14.00),
+        ],
+    )
+    seq = [ext_other, ext_cafe]
+    idx = {"i": 0}
+
+    def _next_ext(_bytes: bytes, _mime: str, _timeout: float) -> ReceiptExtraction:
+        res = seq[min(idx["i"], len(seq) - 1)]
+        idx["i"] += 1
+        return res
+
+    client, _, _ = app_factory(providers={"ocria-nano": StubProvider(handler=_next_ext)})
+
+    # Creating a custom variant BEFORE seeding should not prevent default seeds later
+    bad_rest = client.post(
+        "/api/aliases/variants",
+        json={"canonical_name": "House Salad", "item_type": "restaurant"},
+    )
+    assert bad_rest.status_code == 400
+
+    custom = client.post(
+        "/api/aliases/variants",
+        json={"canonical_name": "Custom Soap", "item_type": "other", "parent_category": "Personal Care"},
+    )
+    assert custom.status_code == 201
+    variants = client.get("/api/aliases/variants").json()["variants"]
+    assert len(variants) > 5
+
+    r_other = client.post("/api/receipts", files={"file": ("sephora.jpg", make_readable_image(fmt="JPEG", seed=31), "image/jpeg")})
+    assert r_other.status_code == 201
+    assert r_other.json()["store_type"] == "other"
+
+    r_cafe = client.post("/api/receipts", files={"file": ("cafe.jpg", make_readable_image(fmt="JPEG", seed=32), "image/jpeg")})
+    assert r_cafe.status_code == 201
+    items = r_cafe.json()["line_items"]
+    assert items[0]["canonical_name"] == "12 oz latte"
+    assert items[1]["canonical_name"] == "16 oz latte"
+    assert items[0]["variant_id"] != items[1]["variant_id"]
+    assert items[2]["normalization_status"] == "unknown"
+    assert items[2]["canonical_name"] is None

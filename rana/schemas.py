@@ -12,6 +12,12 @@ HighlightKind = Literal["merchant", "address", "date", "item", "tax", "total", "
 BatchStatus = Literal["queued", "running", "completed", "completed_with_errors", "failed"]
 ItemType = Literal["grocery", "restaurant", "other"]
 NormalizationStatus = Literal["pending", "matched", "unknown", "failed"]
+DuplicateStatus = Literal[
+    "checked_clear",
+    "suspected_duplicate",
+    "skipped_missing_fields",
+    "resolved_not_duplicate",
+]
 BatchItemStatus = Literal[
     "pending",
     "processing",
@@ -58,7 +64,11 @@ class LineItem(BaseModel):
     id: int | None = None
     position: int = 0
     name: str
+    ocr_name: str | None = None
+    name_manually_edited: bool = False
     price: float | None = None
+    ocr_price: float | None = None
+    price_manually_edited: bool = False
     quantity: float | None = None
     unit: str | None = None
     raw_line: str | None = None
@@ -132,6 +142,18 @@ class ReceiptOut(BaseModel):
     store_type: ItemType = "other"
     normalization_failed: bool = False
     normalization_error: str | None = None
+    ocr_confidence: float | None = None
+    needs_review: bool = False
+    review_reason: str | None = None
+    excluded_from_stats: bool = False
+    duplicate_status: DuplicateStatus = "checked_clear"
+    duplicate_of_receipt_id: int | None = None
+    duplicate_skip_reason: str | None = None
+    totals_mismatch: bool = False
+    totals_mismatch_reason: str | None = None
+    ocr_total: float | None = None
+    is_manual_edit: bool = False
+    missing_image: bool = False
     created_at: str
     updated_at: str
 
@@ -256,6 +278,57 @@ class ParentHierarchyOut(BaseModel):
     item_type: ItemType
     subcategories: list[str] = Field(default_factory=list)
     variants: list[CanonicalVariantOut] = Field(default_factory=list)
+
+
+class LineItemPatchIn(BaseModel):
+    id: int | None = None
+    position: int | None = None
+    name: str | None = None
+    price: float | None = None
+    canonical_name: str | None = None
+    parent_category: str | None = None
+    subcategory: str | None = None
+
+
+class ReceiptPatchIn(BaseModel):
+    merchant: str | None = None
+    address: str | None = None
+    receipt_date: str | None = None
+    subtotal: float | None = None
+    tax: float | None = None
+    fees: float | None = None
+    total: float | None = None
+    card_last4: str | None = None
+    line_items: list[LineItemPatchIn] | None = None
+
+
+class DuplicateResolutionIn(BaseModel):
+    action: Literal["keep_both", "delete_duplicate"]
+
+
+class BacklogOut(BaseModel):
+    items: list[ReceiptOut] = Field(default_factory=list)
+    total: int = 0
+    counts_by_reason: dict[str, int] = Field(default_factory=dict)
+
+
+class SuggestedAliasOut(BaseModel):
+    id: int
+    store_key: str
+    shorthand_norm: str
+    shorthand_sample: str
+    canonical_name: str
+    item_type: ItemType
+    variant_id: int | None = None
+    status: Literal["pending", "promoted", "dismissed"]
+    receipt_count: int = 0
+    created_at: str
+
+
+class ImageCheckOut(BaseModel):
+    checked: int
+    missing_count: int
+    missing_ids: list[int] = Field(default_factory=list)
 
 
 def normalize_extraction_dict(data: dict[str, Any]) -> dict[str, Any]:

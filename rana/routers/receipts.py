@@ -12,7 +12,14 @@ from rana.pipeline import (
     UnreadablePreviewError,
 )
 from rana.providers import ProviderRegistry
-from rana.schemas import ReceiptHighlightsOut, ReceiptOut, ReceiptStatus
+from rana.schemas import (
+    DuplicateResolutionIn,
+    ImageCheckOut,
+    ReceiptHighlightsOut,
+    ReceiptOut,
+    ReceiptPatchIn,
+    ReceiptStatus,
+)
 from rana.storage import UnsupportedMediaError
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -70,6 +77,13 @@ async def upload_receipt(
         content=receipt.model_dump(mode="json"),
         status_code=201 if created else 200,
     )
+
+
+@router.post("/api/receipts/check-images", response_model=ImageCheckOut)
+def check_receipt_images(
+    pipe: ReceiptPipeline = Depends(get_pipeline),
+) -> ImageCheckOut:
+    return pipe.check_all_images()
 
 
 @router.get("/api/receipts/{receipt_id}", response_model=ReceiptOut)
@@ -173,6 +187,72 @@ async def reprocess_receipt(
         return await run_in_threadpool(pipe.enrich, receipt_id, provider=provider)
     except ReceiptNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.patch("/api/receipts/{receipt_id}", response_model=ReceiptOut)
+def patch_receipt(
+    receipt_id: int,
+    payload: ReceiptPatchIn,
+    pipe: ReceiptPipeline = Depends(get_pipeline),
+) -> ReceiptOut:
+    try:
+        return pipe.patch_receipt(receipt_id, payload)
+    except ReceiptNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/api/receipts/{receipt_id}")
+def delete_receipt(
+    receipt_id: int,
+    pipe: ReceiptPipeline = Depends(get_pipeline),
+) -> dict[str, object]:
+    deleted = pipe.delete_receipt(receipt_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Receipt {receipt_id} not found")
+    return {"deleted": True, "id": receipt_id}
+
+
+@router.post("/api/receipts/{receipt_id}/duplicate-resolution")
+def resolve_duplicate_receipt(
+    receipt_id: int,
+    payload: DuplicateResolutionIn,
+    pipe: ReceiptPipeline = Depends(get_pipeline),
+) -> dict[str, object]:
+    try:
+        return pipe.resolve_duplicate(receipt_id, payload.action)
+    except ReceiptNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/api/receipts/{receipt_id}/reattach", response_model=ReceiptOut)
+async def reattach_receipt_file(
+    receipt_id: int,
+    file: UploadFile = File(...),
+    provider: str | None = None,
+    pipe: ReceiptPipeline = Depends(get_pipeline),
+) -> ReceiptOut:
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File too large (max 25 MB)")
+    try:
+        return await run_in_threadpool(
+            pipe.reattach,
+            receipt_id,
+            data,
+            filename=file.filename,
+            content_type=file.content_type,
+            provider=provider,
+        )
+    except ReceiptNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except UnsupportedMediaError as exc:
+        raise HTTPException(status_code=415, detail=str(exc)) from exc
+    except DuplicateReceiptError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get("/api/receipts/{receipt_id}/highlights", response_model=ReceiptHighlightsOut)

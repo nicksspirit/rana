@@ -12,14 +12,22 @@ from PIL import Image, ImageOps
 from rana.chunking import ImageChunk, dedupe_chunk_items, slice_receipt_image
 from rana.config import Settings
 from rana.filestore import FileStore, make_storage_key
+from rana.integrity import (
+    apply_sticky_edits,
+    compute_ocr_confidence,
+    evaluate_duplicate_check,
+    evaluate_review_routing,
+    evaluate_totals_mismatch,
+    normalize_address_key,
+)
 from rana.normalize import (
     EmbeddingProvider,
     LocalNgramEmbeddingProvider,
     NormalizedItemResult,
     classify_store_type,
     compute_restaurant_scope_key,
-    normalize_chain_name,
     normalize_line_item,
+    normalize_store_key,
 )
 from rana.parser import _NON_TOTAL_QUALIFIER_RE
 from rana.providers import ProviderRegistry, ProviderRunResult
@@ -29,9 +37,11 @@ from rana.schemas import (
     ChunkRecord,
     HighlightBox,
     HighlightKind,
+    ImageCheckOut,
     ReceiptExtraction,
     ReceiptHighlightsOut,
     ReceiptOut,
+    ReceiptPatchIn,
     ReceiptStatus,
 )
 from rana.storage import (
@@ -386,14 +396,14 @@ class ReceiptPipeline:
                 normalization_error=None,
                 item_updates=(),
             )
-            return updated or receipt
+            return self._evaluate_and_apply_integrity(updated or receipt)
 
         try:
             self.repo.seed_default_variants(self.embedder)
             store_key = (
                 compute_restaurant_scope_key(receipt.merchant, receipt.address)
                 if store_type == "restaurant"
-                else normalize_chain_name(receipt.merchant).lower()
+                else normalize_store_key(receipt.merchant or "unknown", item_type=store_type)
             )
             restaurant_scope_key = store_key if store_type == "restaurant" else None
             catalog = self.repo.list_catalog_variants()
@@ -438,7 +448,7 @@ class ReceiptPipeline:
                 normalization_error=None,
                 item_updates=updates,
             )
-            return updated or receipt
+            return self._evaluate_and_apply_integrity(updated or receipt)
         except Exception as exc:
             err_msg = str(exc) or exc.__class__.__name__
             failed_updates = [
@@ -468,7 +478,54 @@ class ReceiptPipeline:
                 normalization_error=err_msg,
                 item_updates=failed_updates,
             )
-            return updated or receipt
+            return self._evaluate_and_apply_integrity(updated or receipt)
+
+    def _evaluate_and_apply_integrity(self, receipt: ReceiptOut) -> ReceiptOut:
+        candidates = self.repo.list_duplicate_candidates()
+        dup_res = evaluate_duplicate_check(
+            receipt.address,
+            receipt.receipt_date,
+            receipt.total,
+            candidates,
+            self_id=receipt.id,
+        )
+        totals_res = evaluate_totals_mismatch(
+            receipt.line_items,
+            receipt.subtotal,
+            receipt.tax,
+            receipt.fees,
+            receipt.total,
+        )
+        ocr_conf = compute_ocr_confidence(receipt.to_extraction(), receipt.status)
+        missing_img = receipt.missing_image or not self.file_store.exists(receipt.image_path)
+        effective_dup_status = (
+            "resolved_not_duplicate"
+            if receipt.duplicate_status == "resolved_not_duplicate"
+            and dup_res.status == "suspected_duplicate"
+            else dup_res.status
+        )
+        review_dec = evaluate_review_routing(
+            receipt.status,
+            ocr_conf,
+            totals_res.mismatch,
+            effective_dup_status,
+            missing_img,
+        )
+        updated = self.repo.apply_receipt_integrity(
+            receipt.id,
+            ocr_confidence=ocr_conf,
+            normalized_address=normalize_address_key(receipt.address),
+            duplicate_status=dup_res.status,
+            duplicate_of_receipt_id=dup_res.duplicate_of_id,
+            duplicate_skip_reason=dup_res.skip_reason,
+            totals_mismatch=totals_res.mismatch,
+            totals_mismatch_reason=totals_res.reason,
+            needs_review=review_dec.needs_review,
+            review_reason=review_dec.review_reason,
+            excluded_from_stats=review_dec.excluded_from_stats,
+            missing_image=missing_img,
+        )
+        return updated or receipt
 
     def _process_image(
         self,
@@ -747,6 +804,8 @@ class ReceiptPipeline:
             ocr_image_bytes=ocr_bytes,
             ocr_mime_type=ocr_mime,
         )
+        manual_fields, manual_items = self.repo.get_manual_overrides(receipt_id)
+        extraction = apply_sticky_edits(processed.extraction, manual_fields, manual_items)
         try:
             updated = self.repo.update_receipt_retake(
                 receipt_id,
@@ -759,7 +818,7 @@ class ReceiptPipeline:
                 provider=processed.provider,
                 fallback_from=processed.fallback_from,
                 enrichment_error=processed.enrichment_error,
-                extraction=processed.extraction,
+                extraction=extraction,
                 chunks=processed.chunks,
             )
         except sqlite3.IntegrityError as exc:
@@ -769,9 +828,28 @@ class ReceiptPipeline:
         if updated is None:
             raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
 
+        self.repo.flag_missing_image(receipt_id, False)
         if prev.image_path != image_path and self.repo.find_by_sha256(prev.image_sha256) is None:
             self.file_store.delete(prev.image_path)
-        return self._normalize_saved_receipt(updated)
+        refreshed = self.repo.get(receipt_id) or updated
+        return self._normalize_saved_receipt(refreshed)
+
+    def reattach(
+        self,
+        receipt_id: int,
+        image_bytes: bytes,
+        *,
+        filename: str | None = None,
+        content_type: str | None = None,
+        provider: str | None = None,
+    ) -> ReceiptOut:
+        return self.retake(
+            receipt_id,
+            image_bytes,
+            filename=filename,
+            content_type=content_type,
+            provider=provider,
+        )
 
     def read_media(self, receipt_id: int) -> tuple[ReceiptOut, bytes]:
         receipt = self.repo.get(receipt_id)
@@ -780,6 +858,7 @@ class ReceiptPipeline:
         try:
             data = self.file_store.read_bytes(receipt.image_path)
         except FileNotFoundError as exc:
+            self.repo.flag_missing_image(receipt_id, True)
             raise ReceiptNotFoundError(f"Media file missing for receipt {receipt_id}") from exc
         return receipt, data
 
@@ -799,6 +878,8 @@ class ReceiptPipeline:
         existing, image_bytes = self.read_media(receipt_id)
         processed = self._process_image(image_bytes, existing.mime_type, provider)
         target = resolve_enrichment_result(existing, processed)
+        manual_fields, manual_items = self.repo.get_manual_overrides(receipt_id)
+        sticky_extraction = apply_sticky_edits(target.extraction, manual_fields, manual_items)
         updated = self.repo.update_receipt_enrichment(
             receipt_id,
             status=target.status,
@@ -806,7 +887,7 @@ class ReceiptPipeline:
             provider=target.provider,
             fallback_from=target.fallback_from,
             enrichment_error=target.enrichment_error,
-            extraction=target.extraction,
+            extraction=sticky_extraction,
             chunks=target.chunks,
             expected_sha256=existing.image_sha256,
         )
@@ -816,6 +897,48 @@ class ReceiptPipeline:
                 raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
             return current
         return self._normalize_saved_receipt(updated)
+
+    def patch_receipt(self, receipt_id: int, patch: ReceiptPatchIn) -> ReceiptOut:
+        updated = self.repo.patch_receipt(receipt_id, patch, embedder=self.embedder)
+        if updated is None:
+            raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
+        self.repo.refresh_suggested_aliases()
+        return self._evaluate_and_apply_integrity(updated)
+
+    def delete_receipt(self, receipt_id: int) -> bool:
+        image_path = self.repo.delete_receipt(receipt_id)
+        if image_path is None:
+            return False
+        if self.repo.count_receipts_with_image_path(image_path) == 0:
+            self.file_store.delete(image_path)
+        return True
+
+    def resolve_duplicate(self, receipt_id: int, action: str) -> dict[str, Any]:
+        if action == "delete_duplicate":
+            deleted = self.delete_receipt(receipt_id)
+            if not deleted:
+                raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
+            return {"deleted": True, "id": receipt_id}
+        if action == "keep_both":
+            updated = self.repo.resolve_duplicate_keep_both(receipt_id)
+            if updated is None:
+                raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
+            final = self._evaluate_and_apply_integrity(updated)
+            return final.model_dump()
+        raise ValueError(f"Unsupported duplicate resolution action: {action}")
+
+    def check_all_images(self) -> ImageCheckOut:
+        rows = self.repo.list_all_receipt_image_paths()
+        missing_ids: list[int] = []
+        for rid, path in rows:
+            if not self.file_store.exists(path):
+                self.repo.flag_missing_image(rid, True)
+                missing_ids.append(rid)
+        return ImageCheckOut(
+            checked=len(rows),
+            missing_count=len(missing_ids),
+            missing_ids=missing_ids,
+        )
 
     def get_highlights(self, receipt_id: int) -> ReceiptHighlightsOut:
         receipt, image_bytes = self.read_media(receipt_id)

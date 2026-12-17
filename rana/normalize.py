@@ -174,7 +174,6 @@ _SHORTHAND_TOKENS: dict[str, str] = {
     "ygrt": "yogurt",
     "sprg": "spring",
     "blk": "black",
-    "black": "blackberries",
     "batt": "batteries",
     "12ct": "12-count",
     "8pk": "8-pack",
@@ -344,6 +343,29 @@ def compute_restaurant_scope_key(merchant: str | None, address: str | None) -> s
     return f"{chain}|{loc}"
 
 
+def normalize_store_key(store_key: str, *, item_type: ItemType) -> str:
+    cleaned = (store_key or "").strip()
+    if not cleaned:
+        raise ValueError("store_key cannot be empty")
+    if cleaned == "*":
+        return "*"
+    if item_type == "restaurant":
+        if "|" in cleaned:
+            chain_raw, loc_raw = cleaned.split("|", 1)
+            return compute_restaurant_scope_key(chain_raw, loc_raw)
+        return normalize_chain_name(cleaned).lower()
+    return normalize_chain_name(cleaned).lower()
+
+
+_STORE_KEYWORD_PATTERNS: tuple[tuple[ItemType, tuple[re.Pattern[str], ...]], ...] = tuple(
+    (
+        itype,
+        tuple(re.compile(rf"\b{re.escape(kw)}\b", re.I) for kw in keywords),
+    )
+    for itype, keywords in _STORE_KEYWORDS
+)
+
+
 def classify_store_type(merchant: str | None, raw_text: str = "") -> ItemType:
     """Classify a receipt/store into grocery, restaurant, or other."""
     haystack = (merchant or "").lower().strip()
@@ -351,8 +373,8 @@ def classify_store_type(merchant: str | None, raw_text: str = "") -> ItemType:
         haystack = "\n".join(raw_text.splitlines()[:4]).lower()
     if not haystack:
         return "other"
-    for item_type, keywords in _STORE_KEYWORDS:
-        if any(kw in haystack for kw in keywords):
+    for item_type, patterns in _STORE_KEYWORD_PATTERNS:
+        if any(pat.search(haystack) for pat in patterns):
             return item_type
     return "other"
 
@@ -381,17 +403,19 @@ def parse_hierarchy_path(raw: str | Sequence[str | None] | None) -> tuple[str | 
 
 
 _SIZE_PATTERNS: tuple[tuple[re.Pattern[str], float | None, str], ...] = (
-    (re.compile(r"\b(?:half[-\s]?gal(?:lon)?|hgal|1/2\s*gal(?:lon)?)\b", re.I), 0.5, "gal"),
-    (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?gal(?:lon)?\b", re.I), None, "gal"),
+    (re.compile(r"\b(?:half[-\s]?gal(?:lons?)?|hgal|1/2\s*gal(?:lons?)?)\b", re.I), 0.5, "gal"),
+    (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?gal(?:lons?)?\b", re.I), None, "gal"),
+    (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?(?:quarts?|qts?)\b", re.I), None, "qt"),
+    (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?(?:pints?|pts?)\b", re.I), None, "pt"),
     (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?fl\.?\s*oz\b", re.I), None, "fl_oz"),
     (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?oz\b", re.I), None, "oz"),
-    (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?lb\b", re.I), None, "lb"),
-    (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?kg\b", re.I), None, "kg"),
+    (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?lbs?\b", re.I), None, "lb"),
+    (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?kgs?\b", re.I), None, "kg"),
     (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?g\b", re.I), None, "g"),
-    (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?ml\b", re.I), None, "ml"),
+    (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?mls?\b", re.I), None, "ml"),
     (re.compile(r"\b(\d+(?:\.\d+)?)\s*[-\s]?l\b", re.I), None, "l"),
-    (re.compile(r"\b(\d+)\s*[-\s]?(?:ct|count)\b", re.I), None, "ct"),
-    (re.compile(r"\b(\d+)\s*[-\s]?(?:pk|pack)\b", re.I), None, "pk"),
+    (re.compile(r"\b(\d+)\s*[-\s]?(?:cts?|counts?)\b", re.I), None, "ct"),
+    (re.compile(r"\b(\d+)\s*[-\s]?(?:pks?|packs?)\b", re.I), None, "pk"),
 )
 
 
@@ -471,7 +495,9 @@ def _sizes_compatible(
     variant: CatalogVariant,
 ) -> bool:
     ival, iunit = item_size
-    if ival is None or variant.size_value is None:
+    if (ival is None) != (variant.size_value is None):
+        return False
+    if ival is None:
         return True
     if iunit != variant.size_unit:
         return False
@@ -481,7 +507,7 @@ def _sizes_compatible(
 def _match_restaurant_menu(raw_name: str) -> tuple[str, str | None, str] | None:
     expanded = expand_shorthand(raw_name)
     for keyword, parent, sub, canonical in _RESTAURANT_MENU_PARENTS:
-        if keyword in expanded:
+        if re.search(rf"\b{re.escape(keyword)}\b", expanded):
             p, s = flatten_hierarchy((parent, sub))
             if p is not None:
                 return p, s, canonical
@@ -572,9 +598,14 @@ def normalize_line_item(
         menu_hit = _match_restaurant_menu(raw_name)
         if menu_hit is not None:
             parent, sub, canonical = menu_hit
+            sized_canonical = (
+                f"{size_val:g} {size_unit} {canonical}"
+                if size_val is not None and size_unit is not None
+                else canonical
+            )
             return NormalizedItemResult(
                 variant_id=None,
-                canonical_name=canonical,
+                canonical_name=sized_canonical,
                 item_type="restaurant",
                 normalization_status="matched",
                 parent_category=parent,

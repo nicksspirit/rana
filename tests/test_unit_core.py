@@ -587,26 +587,54 @@ def test_parse_json_reply_and_strict_schema_for_mistral() -> None:
     assert schema["additionalProperties"] is False
 
 
-def test_parse_settings_defaults_and_blank_env_strings() -> None:
-    defaults = parse_settings({})
+def test_parse_settings_defaults_and_blank_env_strings(monkeypatch: pytest.MonkeyPatch) -> None:
+    names = (
+        "RANA_DB_PATH", "RANA_IMAGE_DIR", "RANA_BATCH_ROOT_DIR", "RANA_STORAGE_BACKEND",
+        "RANA_S3_BUCKET", "RANA_S3_PREFIX", "RANA_S3_ENDPOINT_URL", "RANA_S3_REGION",
+        "RANA_PROVIDER", "RANA_ENRICHMENT_ENABLED", "RANA_PROVIDER_TIMEOUT_S",
+        "RANA_LONG_RECEIPT_PX", "RANA_LONG_RECEIPT_RATIO", "RANA_CHUNK_TARGET_HEIGHT_PX",
+        "RANA_CHUNK_OVERLAP_PX", "OLLAMA_CLOUD_MODEL", "MISTRAL_OCR_MODEL",
+        "RANA_GEMINI_MODEL", "RANA_CLAUDE_MODEL", "RANA_PYDANTIC_AI_MODEL",
+    )
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    defaults = parse_settings()
     assert defaults == Settings()
 
-    parsed = parse_settings(
-        {
-            "RANA_DB_PATH": "  ",
-            "RANA_PROVIDER_TIMEOUT_S": "",
-            "RANA_ENRICHMENT_ENABLED": "YES",
-            "RANA_GEMINI_MODEL": "google:gemini-2.5-pro",
-            "RANA_CLAUDE_MODEL": "anthropic:claude-sonnet-4",
-            "RANA_PYDANTIC_AI_MODEL": "  ",
-        }
-    )
+    for name, value in {
+        "RANA_DB_PATH": "  ",
+        "RANA_PROVIDER_TIMEOUT_S": "",
+        "RANA_ENRICHMENT_ENABLED": "YES",
+        "RANA_GEMINI_MODEL": "google:gemini-2.5-pro",
+        "RANA_CLAUDE_MODEL": "anthropic:claude-sonnet-4",
+        "RANA_PYDANTIC_AI_MODEL": "  ",
+    }.items():
+        monkeypatch.setenv(name, value)
+    parsed = parse_settings()
     assert parsed.db_path == Path("data/rana.db")
     assert parsed.provider_timeout_s == 30.0
     assert parsed.enrichment_enabled is True
     assert parsed.gemini_model == "google:gemini-2.5-pro"
     assert parsed.claude_model == "anthropic:claude-sonnet-4"
     assert parsed.pydantic_ai_model is None
+
+
+def test_parse_settings_rejects_invalid_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    from environs import EnvError
+
+    monkeypatch.setenv("RANA_PROVIDER_TIMEOUT_S", "not-a-number")
+    with pytest.raises(EnvError):
+        parse_settings()
+
+    monkeypatch.setenv("RANA_PROVIDER_TIMEOUT_S", "30")
+    monkeypatch.setenv("RANA_ENRICHMENT_ENABLED", "sometimes")
+    with pytest.raises(EnvError):
+        parse_settings()
+
+    monkeypatch.delenv("RANA_ENRICHMENT_ENABLED")
+    monkeypatch.setenv("RANA_STORAGE_BACKEND", "unknown")
+    with pytest.raises(ValueError, match="RANA_STORAGE_BACKEND"):
+        parse_settings()
 
 
 @pytest.mark.parametrize(

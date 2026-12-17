@@ -1,0 +1,42 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from starlette.concurrency import run_in_threadpool
+
+from rana.deps import get_pipeline, get_repo
+from rana.pipeline import ReceiptNotFoundError, ReceiptPipeline
+from rana.schemas import BacklogOut, ReceiptOut
+from rana.storage import ReceiptRepository
+
+router = APIRouter()
+
+
+@router.get("/api/backlog", response_model=BacklogOut)
+def list_backlog(
+    reason: str | None = Query(default=None),
+    repo: ReceiptRepository = Depends(get_repo),
+) -> BacklogOut:
+    return repo.list_backlog(reason=reason)
+
+
+@router.post("/api/backlog/{receipt_id}/approve", response_model=ReceiptOut)
+def approve_backlog_receipt(
+    receipt_id: int,
+    repo: ReceiptRepository = Depends(get_repo),
+) -> ReceiptOut:
+    updated = repo.approve_backlog_receipt(receipt_id)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Receipt {receipt_id} not found")
+    return updated
+
+
+@router.post("/api/backlog/{receipt_id}/reprocess", response_model=ReceiptOut)
+async def reprocess_backlog_receipt(
+    receipt_id: int,
+    provider: str | None = None,
+    pipe: ReceiptPipeline = Depends(get_pipeline),
+) -> ReceiptOut:
+    try:
+        return await run_in_threadpool(pipe.enrich, receipt_id, provider=provider)
+    except ReceiptNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

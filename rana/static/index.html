@@ -26,6 +26,13 @@
         <h1 class="brand-title">Rana</h1>
       </div>
 
+      <nav class="nav-tabs" aria-label="Primary sections">
+        <button id="nav-receipts-tab" class="nav-tab active" type="button" data-view="receipts">Receipts</button>
+        <button id="nav-backlog-tab" class="nav-tab" type="button" data-view="backlog">
+          Backlog <span id="nav-backlog-count" class="nav-count" hidden>0</span>
+        </button>
+      </nav>
+
       <div class="topbar-controls">
         <span id="network-pill" class="status-tag status-online" role="status" aria-live="polite">
           <span class="status-dot" aria-hidden="true"></span>
@@ -159,6 +166,33 @@
       <div id="receipts-list" class="ledger-list"></div>
       <p id="receipts-empty" class="empty-state" hidden>No receipts match this filter</p>
     </section>
+
+    <section class="sheet ledger-section" id="backlog-section" aria-labelledby="backlog-heading" hidden>
+      <div class="section-header">
+        <div class="section-header-left">
+          <h2 id="backlog-heading" class="section-title">Backlog</h2>
+          <span id="backlog-count" class="mono-meta">0 needing review</span>
+        </div>
+        <div class="queue-actions">
+          <button id="check-images-btn" class="btn btn-secondary btn-sm" type="button">Check missing images</button>
+        </div>
+      </div>
+
+      <div id="alias-suggestions-banner" class="alias-banner" hidden></div>
+
+      <div class="filter-tabs" id="backlog-filter-tabs" role="tablist" aria-label="Filter backlog by reason">
+        <button class="filter-tab active" type="button" data-backlog-reason="all" role="tab" aria-selected="true">All</button>
+        <button class="filter-tab" type="button" data-backlog-reason="low_confidence" role="tab" aria-selected="false">Low confidence</button>
+        <button class="filter-tab" type="button" data-backlog-reason="totals_mismatch" role="tab" aria-selected="false">Totals mismatch</button>
+        <button class="filter-tab" type="button" data-backlog-reason="suspected_duplicate" role="tab" aria-selected="false">Duplicates</button>
+        <button class="filter-tab" type="button" data-backlog-reason="missing_image" role="tab" aria-selected="false">Missing image</button>
+        <button class="filter-tab" type="button" data-backlog-reason="unreadable" role="tab" aria-selected="false">Unreadable</button>
+        <button class="filter-tab" type="button" data-backlog-reason="partial" role="tab" aria-selected="false">Partial</button>
+      </div>
+
+      <div id="backlog-list" class="ledger-list"></div>
+      <p id="backlog-empty" class="empty-state" hidden>Backlog is clear</p>
+    </section>
   </main>
 
   <div id="detail-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="detail-title">
@@ -181,6 +215,7 @@
 
   <input id="retake-camera-input" type="file" accept="image/*" capture="environment" hidden>
   <input id="retake-file-input" type="file" accept="image/jpeg,image/png,application/pdf,.pdf" hidden>
+  <input id="reattach-file-input" type="file" accept="image/jpeg,image/png,application/pdf,.pdf" hidden>
 
   <script type="module" src="/static/app.js"></script>
 </body>

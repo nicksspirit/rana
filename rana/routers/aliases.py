@@ -3,7 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from rana.deps import get_pipeline, get_repo
-from rana.normalize import flatten_hierarchy, parse_hierarchy_path
+from rana.normalize import flatten_hierarchy, normalize_store_key, parse_hierarchy_path
 from rana.pipeline import ReceiptPipeline
 from rana.schemas import (
     CanonicalVariantCreateIn,
@@ -12,6 +12,7 @@ from rana.schemas import (
     ParentHierarchyOut,
     StoreAliasCreateIn,
     StoreAliasOut,
+    SuggestedAliasOut,
 )
 from rana.storage import ReceiptRepository
 
@@ -50,10 +51,11 @@ def create_alias(
             embedder=pipe.embedder,
         )
         return repo.upsert_store_alias(
-            store_key=payload.store_key.strip().lower(),
+            store_key=normalize_store_key(payload.store_key, item_type=payload.item_type),
             shorthand_raw=payload.shorthand_raw,
             variant_id=variant.id,
             source="manual",
+            item_type=payload.item_type,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -119,3 +121,34 @@ def list_parents(
     repo.seed_default_variants(pipe.embedder)
     parents: list[ParentHierarchyOut] = repo.list_parent_hierarchies(item_type=store_type)
     return {"parents": parents, "total": len(parents)}
+
+
+@router.get("/api/aliases/suggestions")
+def list_suggested_aliases(
+    repo: ReceiptRepository = Depends(get_repo),
+) -> dict[str, object]:
+    suggestions: list[SuggestedAliasOut] = repo.list_suggested_aliases()
+    return {"suggestions": suggestions, "total": len(suggestions)}
+
+
+@router.post("/api/aliases/suggestions/{suggestion_id}/promote", response_model=StoreAliasOut)
+def promote_suggested_alias(
+    suggestion_id: int,
+    repo: ReceiptRepository = Depends(get_repo),
+    pipe: ReceiptPipeline = Depends(get_pipeline),
+) -> StoreAliasOut:
+    alias = repo.promote_suggested_alias(suggestion_id, embedder=pipe.embedder)
+    if alias is None:
+        raise HTTPException(status_code=404, detail=f"Suggested alias {suggestion_id} not found")
+    return alias
+
+
+@router.post("/api/aliases/suggestions/{suggestion_id}/dismiss")
+def dismiss_suggested_alias(
+    suggestion_id: int,
+    repo: ReceiptRepository = Depends(get_repo),
+) -> dict[str, object]:
+    dismissed = repo.dismiss_suggested_alias(suggestion_id)
+    if not dismissed:
+        raise HTTPException(status_code=404, detail=f"Suggested alias {suggestion_id} not found")
+    return {"dismissed": True, "id": suggestion_id}

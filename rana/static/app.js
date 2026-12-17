@@ -28,10 +28,16 @@ const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 
 const state = {
   receipts: [],
+  backlog: { items: [], total: 0, counts_by_reason: {} },
+  aliasSuggestions: [],
   providers: [],
   batches: [],
+  view: "receipts",
   filter: "all",
+  backlogReason: "all",
   activeReceiptId: null,
+  editMode: false,
+  confirmDelete: false,
   deferredInstallPrompt: null,
   batchPollTimer: null,
 };
@@ -77,7 +83,19 @@ const els =
         receiptsCount: document.getElementById("receipts-count"),
         receiptsList: document.getElementById("receipts-list"),
         receiptsEmpty: document.getElementById("receipts-empty"),
-        filterTabs: Array.from(document.querySelectorAll(".filter-tabs .filter-tab")),
+        receiptsSection: document.getElementById("receipts-section"),
+        backlogSection: document.getElementById("backlog-section"),
+        backlogCount: document.getElementById("backlog-count"),
+        backlogList: document.getElementById("backlog-list"),
+        backlogEmpty: document.getElementById("backlog-empty"),
+        backlogFilterTabs: Array.from(document.querySelectorAll("#backlog-filter-tabs .filter-tab")),
+        checkImagesBtn: document.getElementById("check-images-btn"),
+        aliasSuggestionsBanner: document.getElementById("alias-suggestions-banner"),
+        navReceiptsTab: document.getElementById("nav-receipts-tab"),
+        navBacklogTab: document.getElementById("nav-backlog-tab"),
+        navBacklogCount: document.getElementById("nav-backlog-count"),
+        reattachFileInput: document.getElementById("reattach-file-input"),
+        filterTabs: Array.from(document.querySelectorAll("#receipts-section .filter-tabs .filter-tab")),
         detailModal: document.getElementById("detail-modal"),
         detailTitle: document.getElementById("detail-title"),
         detailStatusBadge: document.getElementById("detail-status-badge"),
@@ -543,6 +561,43 @@ function renderReceiptDetail(receipt) {
       </div>
     `);
   }
+  if (receipt.totals_mismatch) {
+    banners.push(`
+      <div class="alert-banner alert-warn">
+        <strong>Totals mismatch:</strong>
+        ${escapeHtml(receipt.totals_mismatch_reason || "Items do not reconcile with total.")}
+      </div>
+    `);
+  }
+  if (receipt.duplicate_status === "skipped_missing_fields") {
+    banners.push(`
+      <div class="alert-banner alert-warn">
+        <strong>Duplicate check skipped:</strong>
+        ${escapeHtml(receipt.duplicate_skip_reason || "Missing required fields.")}
+      </div>
+    `);
+  }
+  if (receipt.missing_image) {
+    banners.push(`
+      <div class="alert-banner alert-warn">
+        <strong>Missing image:</strong>
+        Stored file was not found on disk. Re-attach the receipt file to restore it.
+      </div>
+    `);
+  }
+
+  const dupBarHtml =
+    receipt.duplicate_status === "suspected_duplicate"
+      ? `
+        <div class="dup-bar">
+          <span><strong>Suspected duplicate</strong> of receipt #${escapeHtml(String(receipt.duplicate_of_receipt_id ?? "?"))}</span>
+          <div class="danger-row">
+            <button class="btn btn-secondary btn-sm" type="button" id="dup-keep-both-btn">Keep both</button>
+            <button class="btn btn-ghost btn-sm" type="button" id="dup-delete-btn">Delete duplicate</button>
+          </div>
+        </div>
+      `
+      : "";
 
   const storeTypeLabel =
     receipt.store_type === "grocery"
@@ -663,8 +718,12 @@ function renderReceiptDetail(receipt) {
 
   els.detailBody.innerHTML = `
     ${banners.join("")}
+    ${dupBarHtml}
     <div class="detail-store-strip">
       <span class="tag">${escapeHtml(storeTypeLabel)}</span>
+      ${receipt.is_manual_edit ? `<span class="tag tag-ok">Sticky edit</span>` : ""}
+      ${receipt.totals_mismatch ? `<span class="tag tag-partial">Totals mismatch</span>` : ""}
+      ${receipt.missing_image ? `<span class="tag tag-failed">Missing image</span>` : ""}
       <span class="mono-meta">${escapeHtml(providerLabel)}</span>
     </div>
     <div class="detail-actions-bar" aria-label="Receipt actions">
@@ -677,6 +736,17 @@ function renderReceiptDetail(receipt) {
           ${ICONS.image}
           <span>Replace file</span>
         </button>
+        ${
+          receipt.missing_image
+            ? `<button class="btn btn-primary btn-sm" type="button" id="detail-reattach-btn">Re-attach file</button>`
+            : ""
+        }
+        <button class="btn btn-secondary btn-sm" type="button" id="detail-edit-toggle-btn">${state.editMode ? "Cancel edit" : "Edit fields & items"}</button>
+        ${
+          state.confirmDelete
+            ? `<span class="danger-row"><button class="btn btn-primary btn-sm" type="button" id="detail-delete-confirm-btn">Confirm delete</button><button class="btn btn-ghost btn-sm" type="button" id="detail-delete-cancel-btn">Cancel</button></span>`
+            : `<button class="btn btn-ghost btn-sm" type="button" id="detail-delete-btn">Delete receipt</button>`
+        }
       </div>
       <div class="detail-actions-group">
         <label class="sr-only" for="reprocess-provider-select">Reprocess provider</label>
@@ -713,6 +783,35 @@ function renderReceiptDetail(receipt) {
       </div>
 
       <div class="ledger-panel">
+        ${
+          state.editMode
+            ? `
+          <form id="receipt-edit-form" class="edit-panel">
+            <div class="edit-grid">
+              <div class="edit-field"><label for="edit-merchant">Merchant</label><input id="edit-merchant" value="${escapeHtml(receipt.merchant || "")}"></div>
+              <div class="edit-field"><label for="edit-date">Date</label><input id="edit-date" value="${escapeHtml(receipt.receipt_date || "")}"></div>
+              <div class="edit-field"><label for="edit-address">Address</label><input id="edit-address" value="${escapeHtml(receipt.address || "")}"></div>
+              <div class="edit-field"><label for="edit-subtotal">Subtotal</label><input id="edit-subtotal" type="number" step="0.01" value="${receipt.subtotal ?? ""}"></div>
+              <div class="edit-field"><label for="edit-tax">Tax</label><input id="edit-tax" type="number" step="0.01" value="${receipt.tax ?? ""}"></div>
+              <div class="edit-field"><label for="edit-total">Total</label><input id="edit-total" type="number" step="0.01" value="${receipt.total ?? ""}"></div>
+            </div>
+            <div class="edit-items-list">
+              ${items
+                .map(
+                  (it) => `
+                <div class="edit-item-row" data-edit-item-id="${it.id ?? ""}" data-edit-item-pos="${it.position ?? 0}">
+                  <input class="edit-item-name" value="${escapeHtml(it.name)}" aria-label="Item name">
+                  <input class="edit-item-price" type="number" step="0.01" value="${it.price ?? ""}" aria-label="Item price">
+                </div>
+              `
+                )
+                .join("")}
+            </div>
+            <button class="btn btn-primary btn-sm" type="submit">Save sticky edits</button>
+          </form>
+        `
+            : ""
+        }
         <div class="fields-grid">
           <div class="field-box"><div class="field-label">Merchant</div><div class="field-value">${escapeHtml(receipt.merchant || "—")}</div></div>
           <div class="field-box"><div class="field-label">Date</div><div class="field-value mono">${escapeHtml(receipt.receipt_date || "—")}</div></div>
@@ -755,6 +854,53 @@ function renderReceiptDetail(receipt) {
       els.retakeFileInput.value = "";
       els.retakeFileInput.click();
     });
+  }
+  const reattachBtn = document.getElementById("detail-reattach-btn");
+  if (reattachBtn && els.reattachFileInput) {
+    reattachBtn.addEventListener("click", () => {
+      els.reattachFileInput.value = "";
+      els.reattachFileInput.click();
+    });
+  }
+  const editToggleBtn = document.getElementById("detail-edit-toggle-btn");
+  if (editToggleBtn) {
+    editToggleBtn.addEventListener("click", () => {
+      state.editMode = !state.editMode;
+      renderDetailModal(receipt);
+    });
+  }
+  const editForm = document.getElementById("receipt-edit-form");
+  if (editForm) {
+    editForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      await saveReceiptEdits(receipt.id);
+    });
+  }
+  const dupKeepBtn = document.getElementById("dup-keep-both-btn");
+  if (dupKeepBtn) {
+    dupKeepBtn.addEventListener("click", () => void resolveDuplicateAction(receipt.id, "keep_both"));
+  }
+  const dupDeleteBtn = document.getElementById("dup-delete-btn");
+  if (dupDeleteBtn) {
+    dupDeleteBtn.addEventListener("click", () => void resolveDuplicateAction(receipt.id, "delete_duplicate"));
+  }
+  const delBtn = document.getElementById("detail-delete-btn");
+  if (delBtn) {
+    delBtn.addEventListener("click", () => {
+      state.confirmDelete = true;
+      renderDetailModal(receipt);
+    });
+  }
+  const delCancelBtn = document.getElementById("detail-delete-cancel-btn");
+  if (delCancelBtn) {
+    delCancelBtn.addEventListener("click", () => {
+      state.confirmDelete = false;
+      renderDetailModal(receipt);
+    });
+  }
+  const delConfirmBtn = document.getElementById("detail-delete-confirm-btn");
+  if (delConfirmBtn) {
+    delConfirmBtn.addEventListener("click", () => void deleteReceiptById(receipt.id));
   }
   if (reprocessBtn) {
     reprocessBtn.addEventListener("click", async () => {
@@ -1042,6 +1188,66 @@ function bindEvents() {
     });
   }
 
+  if (els.navReceiptsTab) {
+    els.navReceiptsTab.addEventListener("click", () => switchView("receipts"));
+  }
+  if (els.navBacklogTab) {
+    els.navBacklogTab.addEventListener("click", () => switchView("backlog"));
+  }
+  for (const tab of els.backlogFilterTabs || []) {
+    tab.addEventListener("click", () => {
+      state.backlogReason = tab.dataset.backlogReason || "all";
+      for (const t of els.backlogFilterTabs) {
+        const active = t === tab;
+        t.classList.toggle("active", active);
+        t.setAttribute("aria-selected", String(active));
+      }
+      void loadBacklog();
+    });
+  }
+  if (els.checkImagesBtn) {
+    els.checkImagesBtn.addEventListener("click", () => void checkMissingImages());
+  }
+  if (els.reattachFileInput) {
+    els.reattachFileInput.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (file && state.activeReceiptId) {
+        await reattachReceiptFile(state.activeReceiptId, file);
+      }
+    });
+  }
+  if (els.backlogList) {
+    els.backlogList.addEventListener("click", (e) => {
+      const approveBtn = e.target.closest("button[data-backlog-approve]");
+      if (approveBtn) {
+        void approveBacklogReceipt(Number(approveBtn.dataset.backlogApprove));
+        return;
+      }
+      const reprocessBtn = e.target.closest("button[data-backlog-reprocess]");
+      if (reprocessBtn) {
+        void reprocessBacklogReceipt(Number(reprocessBtn.dataset.backlogReprocess));
+        return;
+      }
+      const inspectBtn = e.target.closest("button[data-backlog-inspect]");
+      if (inspectBtn) {
+        void openReceiptDetail(Number(inspectBtn.dataset.backlogInspect));
+      }
+    });
+  }
+  if (els.aliasSuggestionsBanner) {
+    els.aliasSuggestionsBanner.addEventListener("click", (e) => {
+      const promoteBtn = e.target.closest("button[data-promote-suggestion]");
+      if (promoteBtn) {
+        void promoteAliasSuggestion(Number(promoteBtn.dataset.promoteSuggestion));
+        return;
+      }
+      const dismissBtn = e.target.closest("button[data-dismiss-suggestion]");
+      if (dismissBtn) {
+        void dismissAliasSuggestion(Number(dismissBtn.dataset.dismissSuggestion));
+      }
+    });
+  }
+
   els.receiptsList.addEventListener("click", (e) => {
     const row = e.target.closest("[data-receipt-id]");
     if (!row) return;
@@ -1242,9 +1448,231 @@ async function init() {
   renderQueue(items);
   queue.startAutoSync();
 
-  await Promise.all([loadProviders(), refreshReceipts(), loadBatches()]);
+  await Promise.all([loadProviders(), refreshReceipts(), loadBatches(), loadBacklog(), loadAliasSuggestions()]);
   if (navigator.onLine) {
     void queue.checkHealthAndFlush();
+  }
+}
+
+function switchView(view) {
+  state.view = view;
+  const isBacklog = view === "backlog";
+  if (els.receiptsSection) els.receiptsSection.hidden = isBacklog;
+  if (els.backlogSection) els.backlogSection.hidden = !isBacklog;
+  if (els.navReceiptsTab) els.navReceiptsTab.classList.toggle("active", !isBacklog);
+  if (els.navBacklogTab) els.navBacklogTab.classList.toggle("active", isBacklog);
+  if (isBacklog) {
+    void loadBacklog();
+    void loadAliasSuggestions();
+  }
+}
+
+async function loadBacklog() {
+  try {
+    const q = state.backlogReason && state.backlogReason !== "all" ? `?reason=${encodeURIComponent(state.backlogReason)}` : "";
+    const res = await fetch(`/api/backlog${q}`);
+    if (!res.ok) return;
+    state.backlog = await res.json();
+    renderBacklog();
+  } catch {
+    // Ignore offline errors.
+  }
+}
+
+function renderBacklog() {
+  const totalCount = Object.values(state.backlog.counts_by_reason || {}).reduce((a, b) => a + b, 0);
+  if (els.navBacklogCount) {
+    els.navBacklogCount.textContent = String(totalCount);
+    els.navBacklogCount.hidden = totalCount === 0;
+  }
+  if (els.backlogCount) {
+    els.backlogCount.textContent = `${state.backlog.total || 0} needing review`;
+  }
+  const items = state.backlog.items || [];
+  if (!els.backlogList || !els.backlogEmpty) return;
+  els.backlogEmpty.hidden = items.length > 0;
+  els.backlogList.innerHTML = items
+    .map(
+      (r) => `
+      <article class="ledger-card">
+        <div class="ledger-card-main">
+          <div>
+            <div class="ledger-merchant">${escapeHtml(r.merchant || `Receipt #${r.id}`)}</div>
+            <div class="ledger-meta mono-meta">
+              <span>#${r.id}</span>
+              <span>${escapeHtml(r.receipt_date || "No date")}</span>
+              <span>${escapeHtml(formatMoney(r.total))}</span>
+              <span class="tag tag-partial">${escapeHtml(r.review_reason || "review")}</span>
+            </div>
+          </div>
+          <div class="queue-actions">
+            <button class="btn btn-primary btn-sm" type="button" data-backlog-approve="${r.id}">Approve</button>
+            <button class="btn btn-secondary btn-sm" type="button" data-backlog-reprocess="${r.id}">Reprocess</button>
+            <button class="btn btn-ghost btn-sm" type="button" data-backlog-inspect="${r.id}">Inspect/Fix</button>
+          </div>
+        </div>
+      </article>
+    `
+    )
+    .join("");
+}
+
+async function loadAliasSuggestions() {
+  try {
+    const res = await fetch("/api/aliases/suggestions");
+    if (!res.ok) return;
+    const data = await res.json();
+    state.aliasSuggestions = data.suggestions || [];
+    renderAliasSuggestions();
+  } catch {
+    // Ignore offline errors.
+  }
+}
+
+function renderAliasSuggestions() {
+  if (!els.aliasSuggestionsBanner) return;
+  const list = state.aliasSuggestions || [];
+  if (!list.length) {
+    els.aliasSuggestionsBanner.hidden = true;
+    els.aliasSuggestionsBanner.innerHTML = "";
+    return;
+  }
+  els.aliasSuggestionsBanner.hidden = false;
+  els.aliasSuggestionsBanner.innerHTML = `
+    <strong>Suggested store aliases (mapped 3+ times):</strong>
+    ${list
+      .map(
+        (s) => `
+        <div class="alias-suggestion-row">
+          <span><code>${escapeHtml(s.shorthand_sample)}</code> at <strong>${escapeHtml(s.store_key)}</strong> → <strong>${escapeHtml(s.canonical_name)}</strong> (${s.receipt_count} receipts)</span>
+          <span class="queue-actions">
+            <button class="btn btn-primary btn-sm" type="button" data-promote-suggestion="${s.id}">Promote</button>
+            <button class="btn btn-ghost btn-sm" type="button" data-dismiss-suggestion="${s.id}">Dismiss</button>
+          </span>
+        </div>
+      `
+      )
+      .join("")}
+  `;
+}
+
+async function approveBacklogReceipt(receiptId) {
+  const res = await fetch(`/api/backlog/${receiptId}/approve`, { method: "POST" });
+  if (res.ok) {
+    showToast(`Receipt #${receiptId} approved`, "ok");
+    await Promise.all([loadBacklog(), refreshReceipts()]);
+  }
+}
+
+async function reprocessBacklogReceipt(receiptId) {
+  const res = await fetch(`/api/backlog/${receiptId}/reprocess`, { method: "POST" });
+  if (res.ok) {
+    showToast(`Receipt #${receiptId} reprocessed`, "ok");
+    await Promise.all([loadBacklog(), refreshReceipts()]);
+  }
+}
+
+async function checkMissingImages() {
+  const res = await fetch("/api/receipts/check-images", { method: "POST" });
+  if (res.ok) {
+    const data = await res.json();
+    showToast(`Checked ${data.checked} receipts: ${data.missing_count} missing`, data.missing_count ? "warn" : "ok");
+    await Promise.all([loadBacklog(), refreshReceipts()]);
+  }
+}
+
+async function promoteAliasSuggestion(id) {
+  const res = await fetch(`/api/aliases/suggestions/${id}/promote`, { method: "POST" });
+  if (res.ok) {
+    showToast("Alias promoted", "ok");
+    await loadAliasSuggestions();
+  }
+}
+
+async function dismissAliasSuggestion(id) {
+  const res = await fetch(`/api/aliases/suggestions/${id}/dismiss`, { method: "POST" });
+  if (res.ok) {
+    await loadAliasSuggestions();
+  }
+}
+
+async function saveReceiptEdits(receiptId) {
+  const parseNum = (v) => (v === "" ? null : Number(v));
+  const itemRows = Array.from(document.querySelectorAll("#receipt-edit-form .edit-item-row")).map((row) => ({
+    id: row.dataset.editItemId ? Number(row.dataset.editItemId) : null,
+    position: Number(row.dataset.editItemPos || 0),
+    name: row.querySelector(".edit-item-name")?.value || "",
+    price: parseNum(row.querySelector(".edit-item-price")?.value ?? ""),
+  }));
+  const payload = {
+    merchant: document.getElementById("edit-merchant")?.value || null,
+    receipt_date: document.getElementById("edit-date")?.value || null,
+    address: document.getElementById("edit-address")?.value || null,
+    subtotal: parseNum(document.getElementById("edit-subtotal")?.value ?? ""),
+    tax: parseNum(document.getElementById("edit-tax")?.value ?? ""),
+    total: parseNum(document.getElementById("edit-total")?.value ?? ""),
+    line_items: itemRows,
+  };
+  const res = await fetch(`/api/receipts/${receiptId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (res.ok) {
+    const updated = await res.json();
+    state.editMode = false;
+    showToast("Saved sticky edits", "ok");
+    renderDetailModal(updated);
+    await Promise.all([refreshReceipts(), loadBacklog(), loadAliasSuggestions()]);
+  }
+}
+
+async function deleteReceiptById(receiptId) {
+  const res = await fetch(`/api/receipts/${receiptId}`, { method: "DELETE" });
+  if (res.ok) {
+    state.confirmDelete = false;
+    els.detailModal.hidden = true;
+    state.activeReceiptId = null;
+    showToast(`Deleted receipt #${receiptId}`, "ok");
+    await Promise.all([refreshReceipts(), loadBacklog()]);
+  }
+}
+
+async function resolveDuplicateAction(receiptId, action) {
+  const res = await fetch(`/api/receipts/${receiptId}/duplicate-resolution`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action }),
+  });
+  if (res.ok) {
+    const data = await res.json();
+    if (action === "delete_duplicate") {
+      els.detailModal.hidden = true;
+      state.activeReceiptId = null;
+      showToast(`Deleted duplicate receipt #${receiptId}`, "ok");
+    } else {
+      showToast("Kept both receipts", "ok");
+      renderDetailModal(data);
+    }
+    await Promise.all([refreshReceipts(), loadBacklog()]);
+  }
+}
+
+async function reattachReceiptFile(receiptId, file) {
+  const form = new FormData();
+  form.append("file", file, file.name);
+  const res = await fetch(`/api/receipts/${receiptId}/reattach`, {
+    method: "POST",
+    body: form,
+  });
+  if (res.ok) {
+    const updated = await res.json();
+    showToast("File re-attached & reprocessed", "ok");
+    renderDetailModal(updated);
+    await Promise.all([refreshReceipts(), loadBacklog()]);
+  } else {
+    const err = await res.json().catch(() => null);
+    showToast(err?.detail || "Re-attach failed", "err");
   }
 }
 
