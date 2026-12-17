@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import tempfile
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -147,19 +149,21 @@ class S3FileStore:
         self.endpoint_url = endpoint_url
         self.region = region
         self._client = client
+        self._lock = threading.Lock()
 
     def _get_client(self) -> Any:
-        if self._client is None:
-            import boto3
-            from botocore.config import Config
+        with self._lock:
+            if self._client is None:
+                import boto3
+                from botocore.config import Config
 
-            self._client = boto3.client(
-                "s3",
-                endpoint_url=self.endpoint_url,
-                region_name=self.region,
-                config=Config(signature_version="s3v4"),
-            )
-        return self._client
+                self._client = boto3.client(
+                    "s3",
+                    endpoint_url=self.endpoint_url,
+                    region_name=self.region,
+                    config=Config(signature_version="s3v4"),
+                )
+            return self._client
 
     def _object_key(self, key: str) -> str:
         return f"{self.prefix}{clean_key(key)}"
@@ -188,7 +192,10 @@ class S3FileStore:
                 raise FileNotFoundError(cleaned) from exc
             raise
         body = resp["Body"]
-        return body.read() if hasattr(body, "read") else bytes(body)
+        if hasattr(body, "read"):
+            with contextlib.closing(body) if hasattr(body, "close") else contextlib.nullcontext(body):
+                return body.read()
+        return bytes(body)
 
     def delete(self, key: str) -> None:
         cleaned = clean_key(key)

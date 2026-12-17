@@ -15,6 +15,7 @@ LOCAL_PROVIDER_NAME = "ocria-nano"
 class Settings:
     db_path: Path = Path("data/rana.db")
     image_dir: Path = Path("data/receipt_images")
+    batch_root_dir: Path | None = None
     storage_backend: Literal["local", "s3"] = "local"
     s3_bucket: str | None = None
     s3_prefix: str = "receipt_images/"
@@ -63,11 +64,14 @@ def _env_opt_str(env: Mapping[str, str], name: str, default: str | None) -> str 
 def parse_settings(env: Mapping[str, str]) -> Settings:
     raw_pai = env.get("RANA_PYDANTIC_AI_MODEL")
     pydantic_ai_model = (raw_pai.strip() or None) if raw_pai is not None else _DEFAULTS.pydantic_ai_model
+    raw_batch_root = _env_opt_str(env, "RANA_BATCH_ROOT_DIR", None)
+    batch_root_dir = Path(raw_batch_root) if raw_batch_root is not None else _DEFAULTS.batch_root_dir
     raw_backend = _env_str(env, "RANA_STORAGE_BACKEND", _DEFAULTS.storage_backend).lower()
     storage_backend: Literal["local", "s3"] = "s3" if raw_backend == "s3" else "local"
     return Settings(
         db_path=Path(_env_str(env, "RANA_DB_PATH", str(_DEFAULTS.db_path))),
         image_dir=Path(_env_str(env, "RANA_IMAGE_DIR", str(_DEFAULTS.image_dir))),
+        batch_root_dir=batch_root_dir,
         storage_backend=storage_backend,
         s3_bucket=_env_opt_str(env, "RANA_S3_BUCKET", _DEFAULTS.s3_bucket),
         s3_prefix=_env_str(env, "RANA_S3_PREFIX", _DEFAULTS.s3_prefix),

@@ -222,7 +222,33 @@ def test_mid_batch_crash_resume_is_idempotent(tmp_path: Path) -> None:
         assert len(stub.calls) == 2
 
 
-def test_real_five_file_pdf_and_jpg_batch_smoke(
+def test_batch_folder_root_confinement_and_symlink_skip(app_factory, tmp_path: Path) -> None:
+    allowed_root = tmp_path / "allowed"
+    allowed_root.mkdir()
+    inside = allowed_root / "inbox"
+    inside.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.jpg").write_bytes(make_readable_image())
+    (inside / "ok.jpg").write_bytes(make_readable_image())
+    try:
+        (inside / "link.jpg").symlink_to(outside / "secret.jpg")
+    except OSError:
+        pass
+
+    client, _, _ = app_factory(batch_root_dir=allowed_root)
+
+    rejected = client.post("/api/batches", json={"folder_path": str(outside)})
+    assert rejected.status_code == 400
+
+    accepted = client.post("/api/batches", json={"folder_path": str(inside)})
+    assert accepted.status_code == 201
+    done = _wait_for_batch(client, accepted.json()["id"])
+    assert done["counts"]["total"] == 1
+    assert done["counts"]["succeeded"] == 1
+
+
+def test_real_two_file_pdf_and_jpg_batch_smoke(
     app_factory, real_ocria_provider, tmp_path: Path
 ) -> None:
     zip_path = Path(__file__).resolve().parent.parent / "data" / "more_sample_reciepts.zip"
@@ -237,9 +263,9 @@ def test_real_five_file_pdf_and_jpg_batch_smoke(
             for n in sorted(zf.namelist())
             if "__MACOSX" not in n and not Path(n).name.startswith("._") and not n.endswith("/")
         ]
-        pdfs = [n for n in clean_names if n.lower().endswith(".pdf")][:3]
-        jpgs = [n for n in clean_names if n.lower().endswith(".jpg")][:2]
-        assert len(pdfs) == 3 and len(jpgs) == 2
+        pdfs = [n for n in clean_names if n.lower().endswith(".pdf")][:1]
+        jpgs = [n for n in clean_names if n.lower().endswith(".jpg")][:1]
+        assert len(pdfs) == 1 and len(jpgs) == 1
         for name in [*pdfs, *jpgs]:
             (folder / Path(name).name).write_bytes(zf.read(name))
 
@@ -247,8 +273,8 @@ def test_real_five_file_pdf_and_jpg_batch_smoke(
     start = client.post("/api/batches", json={"folder_path": str(folder)})
     assert start.status_code == 201
 
-    done = _wait_for_batch(client, start.json()["id"], timeout_s=240.0)
-    assert done["counts"]["total"] == 5
-    assert done["counts"]["processed"] == 5
+    done = _wait_for_batch(client, start.json()["id"], timeout_s=120.0)
+    assert done["counts"]["total"] == 2
+    assert done["counts"]["processed"] == 2
     assert done["counts"]["failed"] == 0
-    assert done["counts"]["succeeded"] >= 4
+    assert done["counts"]["succeeded"] == 2

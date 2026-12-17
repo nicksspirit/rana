@@ -123,6 +123,7 @@ class OcriaNanoProvider:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._preview_lock = threading.Lock()
         self._parser: Any = None
         self._highlight_parser: Any = None
         self._preview_parser: Any = None
@@ -149,7 +150,7 @@ class OcriaNanoProvider:
             return self._highlight_parser
 
     def _get_preview_parser(self) -> Any:
-        with self._lock:
+        with self._preview_lock:
             if self._preview_parser is None:
                 from liteparse import LiteParse
 
@@ -164,28 +165,13 @@ class OcriaNanoProvider:
 
     def render_pdf_preview(self, pdf_bytes: bytes) -> bytes:
         parser = self._get_preview_parser()
-        with self._lock:
+        with self._preview_lock:
             result = parser.parse(pdf_bytes)
         screenshots = getattr(result, "screenshots", None) or []
         if not screenshots:
             raise ValueError("No preview screenshot generated for PDF")
         first = screenshots[0]
         return bytes(first.image_bytes if hasattr(first, "image_bytes") else first)
-
-    def render_pdf_pages(self, pdf_bytes: bytes) -> list[bytes]:
-        from liteparse import LiteParse
-
-        parser = LiteParse(
-            ocr_enabled=False,
-            extract_screenshots=True,
-            dpi=150,
-            quiet=True,
-        )
-        result = parser.parse(pdf_bytes)
-        return [
-            bytes(s.image_bytes if hasattr(s, "image_bytes") else s)
-            for s in (getattr(result, "screenshots", None) or [])
-        ]
 
     def status(self) -> tuple[bool, str]:
         return True, "local CPU, offline"
@@ -376,10 +362,15 @@ class MistralOcrProvider:
         from mistralai.client import Mistral
 
         b64 = base64.b64encode(image_bytes).decode("ascii")
+        doc_payload = (
+            {"type": "document_url", "document_url": f"data:{mime_type};base64,{b64}"}
+            if mime_type == "application/pdf"
+            else {"type": "image_url", "image_url": f"data:{mime_type};base64,{b64}"}
+        )
         with Mistral(api_key=api_key) as client:
             response = client.ocr.process(
                 model=self.model,
-                document={"type": "image_url", "image_url": f"data:{mime_type};base64,{b64}"},
+                document=doc_payload,
                 document_annotation_format={
                     "type": "json_schema",
                     "json_schema": {

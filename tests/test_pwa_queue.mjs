@@ -11,7 +11,9 @@ import {
   escapeHtml,
   formatBytes,
   formatMoney,
+  inferMimeType,
   isLikelySupportedImage,
+  isSupportedReceiptFile,
   statusLabel,
   summarizeQueueCounts,
 } from "../rana/static/app.js";
@@ -515,4 +517,14 @@ test("app.js pure helpers handle edge cases and canonical status tables", () => 
   assert.equal(isLikelySupportedImage({ type: "", name: "receipt.JPG" }), true);
   assert.equal(isLikelySupportedImage({ type: "application/pdf", name: "r.pdf" }), false);
   assert.equal(isLikelySupportedImage(null), false);
+
+  assert.equal(isSupportedReceiptFile({ type: "application/pdf", name: "r.pdf" }), true);
+  assert.equal(isSupportedReceiptFile({ type: "", name: "scan.PDF" }), true);
+  assert.equal(isSupportedReceiptFile({ type: "text/plain", name: "note.txt" }), false);
+
+  assert.equal(inferMimeType({ type: "", name: "scan.pdf" }), "application/pdf");
+  assert.equal(inferMimeType({ type: "", name: "photo.PNG" }), "image/png");
+  assert.equal(inferMimeType({ type: "", name: "photo.jpeg" }), "image/jpeg");
+  assert.equal(inferMimeType({ type: "", name: "unknown.bin" }), "application/octet-stream");
+  assert.equal(inferMimeType({ type: "image/png", name: "x.jpg" }), "image/png");
 });

@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import logging
 import os
+import stat
 import threading
 from pathlib import Path
 from typing import Literal
 
 from rana.pipeline import ReceiptPipeline
+from rana.quality import NON_RECEIPT_REASON
 from rana.schemas import BatchItemOut, BatchItemStatus, BatchOut, ReceiptOut
 from rana.storage import ReceiptRepository, UnsupportedMediaError
 
 _IGNORED_FILENAMES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
-_NON_RECEIPT_REASON = "Could not identify merchant, line items, or total."
+_BLOCKED_SYSTEM_DIRS = frozenset(
+    {Path("/"), Path("/etc"), Path("/proc"), Path("/sys"), Path("/dev"), Path("/boot"), Path("/root")}
+)
 
 
 class BatchFolderError(ValueError):
@@ -33,12 +38,17 @@ def discover_batch_files(folder_path: Path) -> tuple[tuple[str, str], ...]:
         raise BatchFolderError(f"Batch folder does not exist or is not a directory: {folder_path}")
 
     discovered: list[tuple[str, str]] = []
-    for root, dirnames, filenames in os.walk(folder_path):
-        dirnames[:] = sorted(d for d in dirnames if not is_ignored_batch_entry(d))
+    for root, dirnames, filenames in os.walk(folder_path, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if not is_ignored_batch_entry(d) and not (Path(root) / d).is_symlink()
+        )
         for fname in sorted(filenames):
             if is_ignored_batch_entry(fname):
                 continue
             full_path = Path(root) / fname
+            if full_path.is_symlink() or not full_path.is_file():
+                continue
             discovered.append((str(full_path), fname))
     discovered.sort(key=lambda pair: pair[0])
     return tuple(discovered)
@@ -50,7 +60,7 @@ def classify_batch_outcome(receipt: ReceiptOut, created: bool) -> tuple[BatchIte
         return "duplicate", f"Duplicate of receipt #{receipt.id}"
     if receipt.status == "unreadable":
         reason = receipt.unreadable_reason or "Unreadable receipt media"
-        if _NON_RECEIPT_REASON in reason:
+        if NON_RECEIPT_REASON in reason:
             return "skipped", reason
         return "unreadable", reason
     return "completed", None
@@ -70,12 +80,15 @@ class BatchRunner:
         pipeline: ReceiptPipeline,
         *,
         max_upload_bytes: int = 25 * 1024 * 1024,
+        batch_root_dir: Path | None = None,
     ) -> None:
         self.repo = repo
         self.pipeline = pipeline
         self.max_upload_bytes = max_upload_bytes
+        self.batch_root_dir = batch_root_dir
         self._cond = threading.Condition()
         self._pending_batches: list[int] = []
+        self._active_batch_id: int | None = None
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
 
@@ -93,7 +106,21 @@ class BatchRunner:
             self._cond.notify_all()
 
     def start_batch(self, folder_path: str, *, provider: str | None = None) -> BatchOut:
-        target = Path(folder_path).expanduser()
+        try:
+            target = Path(folder_path).expanduser().resolve(strict=True)
+        except OSError as exc:
+            raise BatchFolderError(f"Batch folder does not exist or is not accessible: {folder_path}") from exc
+        if not target.is_dir():
+            raise BatchFolderError(f"Batch folder is not a directory: {folder_path}")
+        if self.batch_root_dir is not None:
+            try:
+                allowed_root = self.batch_root_dir.expanduser().resolve(strict=True)
+            except OSError as exc:
+                raise BatchFolderError(f"Configured batch root directory is not accessible: {self.batch_root_dir}") from exc
+            if not target.is_relative_to(allowed_root):
+                raise BatchFolderError(f"Batch folder must be inside {allowed_root}")
+        elif target in _BLOCKED_SYSTEM_DIRS:
+            raise BatchFolderError(f"Refusing to scan system directory: {target}")
         files = discover_batch_files(target)
         batch = self.repo.create_batch(folder_path=str(target), provider=provider, files=files)
         if batch.counts.pending > 0:
@@ -107,6 +134,9 @@ class BatchRunner:
         return batch_ids
 
     def resume_batch(self, batch_id: int) -> BatchOut | None:
+        with self._cond:
+            if batch_id == self._active_batch_id or batch_id in self._pending_batches:
+                return self.repo.get_batch(batch_id)
         batch = self.repo.mark_batch_resumed(batch_id)
         if batch is None:
             return None
@@ -130,7 +160,14 @@ class BatchRunner:
                 if self._stop_event.is_set():
                     return
                 batch_id = self._pending_batches.pop(0)
-            self._process_batch(batch_id)
+                self._active_batch_id = batch_id
+            try:
+                self._process_batch(batch_id)
+            except Exception:
+                logging.exception("Unexpected error processing batch %s", batch_id)
+            finally:
+                with self._cond:
+                    self._active_batch_id = None
 
     def _process_batch(self, batch_id: int) -> None:
         batch = self.repo.get_batch(batch_id)
@@ -146,8 +183,9 @@ class BatchRunner:
 
     def _process_one_item(self, item: BatchItemOut, *, provider: str | None) -> None:
         attempt = item.attempts + 1
+        path = Path(item.file_path)
         try:
-            data = Path(item.file_path).read_bytes()
+            st = path.stat(follow_symlinks=False)
         except OSError as exc:
             self.repo.update_batch_item(
                 item.id,
@@ -157,12 +195,32 @@ class BatchRunner:
             )
             return
 
-        if len(data) > self.max_upload_bytes:
+        if not stat.S_ISREG(st.st_mode):
+            self.repo.update_batch_item(
+                item.id,
+                status="skipped",
+                attempts=attempt,
+                reason="Not a regular file",
+            )
+            return
+
+        if st.st_size > self.max_upload_bytes:
             self.repo.update_batch_item(
                 item.id,
                 status="skipped",
                 attempts=attempt,
                 reason="File too large (max 25 MB)",
+            )
+            return
+
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            self.repo.update_batch_item(
+                item.id,
+                status="failed",
+                attempts=attempt,
+                reason=f"Could not read file: {exc}",
             )
             return
 

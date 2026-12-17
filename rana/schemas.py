@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field, field_validator
 ReceiptStatus = Literal["ok", "unreadable", "partial"]
 HighlightKind = Literal["merchant", "address", "date", "item", "tax", "total", "text"]
 BatchStatus = Literal["queued", "running", "completed", "completed_with_errors", "failed"]
+ItemType = Literal["grocery", "restaurant", "other"]
+NormalizationStatus = Literal["pending", "matched", "unknown", "failed"]
 BatchItemStatus = Literal[
     "pending",
     "processing",
@@ -53,12 +55,21 @@ def _normalize_card_last4(value: Any) -> str | None:
 
 
 class LineItem(BaseModel):
+    id: int | None = None
+    position: int = 0
     name: str
     price: float | None = None
     quantity: float | None = None
     unit: str | None = None
     raw_line: str | None = None
     chunk_index: int = 0
+    variant_id: int | None = None
+    canonical_name: str | None = None
+    item_type: ItemType = "other"
+    normalization_status: NormalizationStatus = "pending"
+    parent_category: str | None = None
+    subcategory: str | None = None
+    restaurant_scope_key: str | None = None
 
 
 class ReceiptExtraction(BaseModel):
@@ -118,6 +129,9 @@ class ReceiptOut(BaseModel):
     chunks_succeeded: int = 1
     chunks_failed: int = 0
     chunks: list[ChunkRecord] = Field(default_factory=list)
+    store_type: ItemType = "other"
+    normalization_failed: bool = False
+    normalization_error: str | None = None
     created_at: str
     updated_at: str
 
@@ -182,6 +196,66 @@ class BatchOut(BaseModel):
     items: list[BatchItemOut] = Field(default_factory=list)
     created_at: str
     updated_at: str
+
+
+class CanonicalVariantOut(BaseModel):
+    id: int
+    canonical_name: str
+    item_type: ItemType
+    parent_category: str | None = None
+    subcategory: str | None = None
+    restaurant_scope_key: str | None = None
+    size_value: float | None = None
+    size_unit: str | None = None
+    embedding_model: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class CanonicalVariantCreateIn(BaseModel):
+    canonical_name: str
+    item_type: ItemType = "grocery"
+    parent_category: str | None = None
+    subcategory: str | None = None
+    hierarchy_levels: list[str] | None = None
+    restaurant_scope_key: str | None = None
+    size_value: float | None = None
+    size_unit: str | None = None
+
+
+class StoreAliasCreateIn(BaseModel):
+    store_key: str
+    shorthand_raw: str
+    canonical_name: str
+    item_type: ItemType = "grocery"
+    parent_category: str | None = None
+    subcategory: str | None = None
+    hierarchy_levels: list[str] | None = None
+    restaurant_scope_key: str | None = None
+    size_value: float | None = None
+    size_unit: str | None = None
+
+
+class StoreAliasOut(BaseModel):
+    id: int
+    store_key: str
+    shorthand_norm: str
+    shorthand_raw: str
+    variant_id: int
+    canonical_name: str
+    item_type: ItemType
+    parent_category: str | None = None
+    subcategory: str | None = None
+    restaurant_scope_key: str | None = None
+    source: str
+    created_at: str
+
+
+class ParentHierarchyOut(BaseModel):
+    parent_category: str
+    item_type: ItemType
+    subcategories: list[str] = Field(default_factory=list)
+    variants: list[CanonicalVariantOut] = Field(default_factory=list)
 
 
 def normalize_extraction_dict(data: dict[str, Any]) -> dict[str, Any]:

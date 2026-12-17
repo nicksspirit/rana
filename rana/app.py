@@ -13,7 +13,7 @@ from rana.deps import AppContainer
 from rana.filestore import FileStore, build_file_store
 from rana.pipeline import ReceiptPipeline
 from rana.providers import ProviderRegistry
-from rana.routers import batches, receipts, system
+from rana.routers import aliases, batches, receipts, system
 from rana.storage import ReceiptRepository
 
 
@@ -21,6 +21,7 @@ from rana.storage import ReceiptRepository
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     container: AppContainer = app.state.container
     container.repo.initialize()
+    container.repo.seed_default_variants(container.pipeline.embedder)
     container.batch_runner.resume_incomplete()
     try:
         yield
@@ -40,7 +41,7 @@ def create_app(
     store = file_store or (pipeline.file_store if pipeline is not None else build_file_store(cfg))
     repo = pipeline.repo if pipeline is not None else ReceiptRepository(cfg.db_path)
     pipe = pipeline or ReceiptPipeline(cfg, store, repo, reg)
-    runner = batch_runner or BatchRunner(repo, pipe)
+    runner = batch_runner or BatchRunner(repo, pipe, batch_root_dir=cfg.batch_root_dir)
 
     app = FastAPI(title="Rana", version="0.1.0", lifespan=lifespan)
     app.state.container = AppContainer(
@@ -55,6 +56,7 @@ def create_app(
     app.include_router(system.router)
     app.include_router(receipts.router)
     app.include_router(batches.router)
+    app.include_router(aliases.router)
 
     static_dir = Path(__file__).resolve().parent / "static"
     if static_dir.is_dir():

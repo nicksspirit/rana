@@ -216,7 +216,7 @@ export class OfflineCaptureQueue {
       return existing;
     }
 
-    const resolvedMime = mimeType || fileOrBlob.type || "image/jpeg";
+    const resolvedMime = mimeType || fileOrBlob.type || "application/octet-stream";
     const storedBlob =
       typeof Blob !== "undefined" ? new Blob([bytes], { type: resolvedMime }) : bytes;
     let storedCroppedBlob = null;
@@ -314,7 +314,7 @@ export class OfflineCaptureQueue {
           const filePayload =
             uploadingItem.blob instanceof Blob
               ? uploadingItem.blob
-              : new Blob([uploadingItem.blob], { type: uploadingItem.mimeType || "image/jpeg" });
+              : new Blob([uploadingItem.blob], { type: uploadingItem.mimeType || "application/octet-stream" });
           formData.append("file", filePayload, uploadingItem.filename);
           if (uploadingItem.croppedBlob) {
             const croppedPayload =

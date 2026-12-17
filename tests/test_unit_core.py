@@ -843,3 +843,46 @@ def test_merge_chunk_extractions_and_summarize_chunk_counts() -> None:
     assert summarize_chunk_counts([rec0, failed_rec1], "partial") == (2, 1, 1)
     assert summarize_chunk_counts([], "unreadable") == (1, 0, 0)
     assert summarize_chunk_counts([], "ok") == (1, 1, 0)
+
+
+def test_batch_pure_helpers_and_validate_media_bytes() -> None:
+    from rana.batch import classify_batch_outcome, is_ignored_batch_entry, plan_crash_outcome
+    from rana.quality import NON_RECEIPT_REASON
+    from rana.schemas import ReceiptOut
+    from rana.storage import UnsupportedMediaError, validate_media_bytes
+
+    assert is_ignored_batch_entry("") is True
+    assert is_ignored_batch_entry("__MACOSX") is True
+    assert is_ignored_batch_entry(".DS_Store") is True
+    assert is_ignored_batch_entry("._receipt.jpg") is True
+    assert is_ignored_batch_entry("Thumbs.db") is True
+    assert is_ignored_batch_entry("receipt.pdf") is False
+
+    assert plan_crash_outcome(1) == "retry"
+    assert plan_crash_outcome(2) == "fail"
+
+    base = ReceiptOut(
+        id=1,
+        status="ok",
+        image_path="a.jpg",
+        image_url="/api/receipts/1/image",
+        preview_url="/api/receipts/1/preview",
+        image_size_bytes=100,
+        image_sha256="abc",
+        mime_type="image/jpeg",
+        provider="ocria-nano",
+        created_at="2026-01-01T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z",
+    )
+    assert classify_batch_outcome(base, created=False) == ("duplicate", "Duplicate of receipt #1")
+    assert classify_batch_outcome(base, created=True) == ("completed", None)
+    non_receipt = base.model_copy(update={"status": "unreadable", "unreadable_reason": NON_RECEIPT_REASON})
+    assert classify_batch_outcome(non_receipt, created=True) == ("skipped", NON_RECEIPT_REASON)
+    blurry = base.model_copy(update={"status": "unreadable", "unreadable_reason": "Image is too blurry"})
+    assert classify_batch_outcome(blurry, created=True) == ("unreadable", "Image is too blurry")
+
+    # validate_media_bytes strips ; charset=... parameters
+    mime, ext = validate_media_bytes(b"%PDF-1.4\n%", filename="r.pdf", content_type="application/pdf; charset=binary")
+    assert (mime, ext) == ("application/pdf", "pdf")
+    with pytest.raises(UnsupportedMediaError):
+        validate_media_bytes(b"not a media file", filename="x.txt", content_type="text/plain")

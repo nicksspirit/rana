@@ -195,6 +195,15 @@ export function isSupportedReceiptFile(file) {
   return false;
 }
 
+export function inferMimeType(file) {
+  if (file?.type) return file.type;
+  const name = (file?.name || "").toLowerCase();
+  if (/\.pdf$/.test(name)) return "application/pdf";
+  if (/\.png$/.test(name)) return "image/png";
+  if (/\.jpe?g$/.test(name)) return "image/jpeg";
+  return "application/octet-stream";
+}
+
 const queue = new OfflineCaptureQueue({
   onSynced(receipt) {
     const label = receipt.merchant || `Receipt #${receipt.id}`;
@@ -244,7 +253,7 @@ async function handleFiles(fileList) {
     try {
       const item = await queue.enqueue(file, {
         filename: file.name || "receipt.jpg",
-        mimeType: file.type || "image/jpeg",
+        mimeType: inferMimeType(file),
         provider,
         croppedBlob,
       });
@@ -526,6 +535,21 @@ function renderReceiptDetail(receipt) {
       </div>
     `);
   }
+  if (receipt.normalization_failed) {
+    banners.push(`
+      <div class="alert-banner alert-warn">
+        <strong>Normalization failed:</strong>
+        Raw OCR line items were preserved.${receipt.normalization_error ? ` (${escapeHtml(receipt.normalization_error)})` : ""}
+      </div>
+    `);
+  }
+
+  const storeTypeLabel =
+    receipt.store_type === "grocery"
+      ? "Grocery"
+      : receipt.store_type === "restaurant"
+      ? "Restaurant"
+      : "Other";
 
   const providerLabel = receipt.fallback_from
     ? `${receipt.provider} (fallback from ${receipt.fallback_from})`
@@ -555,9 +579,31 @@ function renderReceiptDetail(receipt) {
                 const chunkTag = multiChunk
                   ? ` <span class="tag mono">C${(it.chunk_index ?? 0) + 1}</span>`
                   : "";
+                const hierLabel = [it.parent_category, it.subcategory].filter(Boolean).join(" › ");
+                let normMetaHtml = "";
+                if (it.normalization_status === "matched" && it.canonical_name) {
+                  const scopeHtml =
+                    it.item_type === "restaurant" && it.restaurant_scope_key
+                      ? ` <span class="norm-scope mono" title="${escapeHtml(it.restaurant_scope_key)}">location-scoped</span>`
+                      : "";
+                  normMetaHtml = `
+                    <div class="item-norm-sub">
+                      <span class="norm-canonical">${escapeHtml(it.canonical_name)}</span>
+                      ${hierLabel ? `<span class="tag">${escapeHtml(hierLabel)}</span>` : ""}
+                      ${scopeHtml}
+                    </div>
+                  `;
+                } else if (it.normalization_status === "unknown") {
+                  normMetaHtml = `<div class="item-norm-sub"><span class="tag tag-pending">Unknown</span></div>`;
+                } else if (it.normalization_status === "failed") {
+                  normMetaHtml = `<div class="item-norm-sub"><span class="tag tag-failed">Norm failed</span></div>`;
+                }
                 return `
                   <tr>
-                    <td>${escapeHtml(it.name)}${chunkTag}</td>
+                    <td>
+                      <div>${escapeHtml(it.name)}${chunkTag}</div>
+                      ${normMetaHtml}
+                    </td>
                     <td class="mono">${escapeHtml(qtyText)}</td>
                     <td class="num">${escapeHtml(formatMoney(it.price))}</td>
                   </tr>
@@ -617,6 +663,10 @@ function renderReceiptDetail(receipt) {
 
   els.detailBody.innerHTML = `
     ${banners.join("")}
+    <div class="detail-store-strip">
+      <span class="tag">${escapeHtml(storeTypeLabel)}</span>
+      <span class="mono-meta">${escapeHtml(providerLabel)}</span>
+    </div>
     <div class="detail-actions-bar" aria-label="Receipt actions">
       <div class="detail-actions-group">
         <button class="btn btn-secondary btn-sm" type="button" id="detail-retake-camera-btn">
@@ -1032,8 +1082,10 @@ function bindEvents() {
 
 function batchStatusTone(status) {
   if (status === "completed") return "ok";
-  if (status === "failed") return "err";
-  if (status === "completed_with_errors") return "warn";
+  if (status === "failed") return "failed";
+  if (status === "unreadable") return "unreadable";
+  if (status === "completed_with_errors" || status === "skipped") return "partial";
+  if (status === "running") return "uploading";
   return "pending";
 }
 
@@ -1053,7 +1105,7 @@ function renderBatches() {
   els.batchList.innerHTML = batches
     .map((batch) => {
       const c = batch.counts || {};
-      const canResume = c.pending > 0 || batch.status === "queued";
+      const canResume = batch.status !== "running" && (c.pending > 0 || batch.status === "queued");
       const issueItems = (batch.items || []).filter(
         (it) => it.status === "failed" || it.status === "unreadable" || it.status === "skipped"
       );

@@ -161,10 +161,12 @@ def app_factory(tmp_path: Path):
         long_receipt_aspect_ratio: float = 2.3,
         chunk_target_height_px: int = 950,
         chunk_overlap_px: int = 140,
+        batch_root_dir: Path | None = None,
     ) -> tuple[TestClient, Settings, ProviderRegistry]:
         settings = Settings(
             db_path=tmp_path / "rana.db",
             image_dir=tmp_path / "receipt_images",
+            batch_root_dir=batch_root_dir,
             provider=default_provider,
             enrichment_enabled=enrichment_enabled,
             provider_timeout_s=provider_timeout_s,

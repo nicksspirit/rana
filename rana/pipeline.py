@@ -4,7 +4,7 @@ import io
 import re
 import sqlite3
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from PIL import Image, ImageOps
@@ -12,6 +12,15 @@ from PIL import Image, ImageOps
 from rana.chunking import ImageChunk, dedupe_chunk_items, slice_receipt_image
 from rana.config import Settings
 from rana.filestore import FileStore, make_storage_key
+from rana.normalize import (
+    EmbeddingProvider,
+    LocalNgramEmbeddingProvider,
+    NormalizedItemResult,
+    classify_store_type,
+    compute_restaurant_scope_key,
+    normalize_chain_name,
+    normalize_line_item,
+)
 from rana.parser import _NON_TOTAL_QUALIFIER_RE
 from rana.providers import ProviderRegistry, ProviderRunResult
 from rana.quality import assess_extraction_readability, assess_image_quality
@@ -345,9 +354,11 @@ def _resolve_optional_cropped(
 
 
 def _is_pdf_parse_error(exc: Exception) -> bool:
+    if isinstance(exc, (TimeoutError, OSError, MemoryError)):
+        return False
     name = exc.__class__.__name__.lower()
     mod = exc.__class__.__module__.lower()
-    return "parseerror" in name or "liteparse" in mod or "pdf" in str(exc).lower()
+    return "parseerror" in name or "liteparse" in mod
 
 
 class ReceiptPipeline:
@@ -357,11 +368,107 @@ class ReceiptPipeline:
         file_store: FileStore,
         repo: ReceiptRepository,
         registry: ProviderRegistry,
+        embedder: EmbeddingProvider | None = None,
     ) -> None:
         self.settings = settings
         self.file_store = file_store
         self.repo = repo
         self.registry = registry
+        self.embedder: EmbeddingProvider = embedder or LocalNgramEmbeddingProvider()
+
+    def _normalize_saved_receipt(self, receipt: ReceiptOut) -> ReceiptOut:
+        store_type = classify_store_type(receipt.merchant, receipt.raw_text)
+        if receipt.status == "unreadable" or not receipt.line_items:
+            updated = self.repo.apply_receipt_normalization(
+                receipt.id,
+                store_type=store_type,
+                normalization_failed=False,
+                normalization_error=None,
+                item_updates=(),
+            )
+            return updated or receipt
+
+        try:
+            self.repo.seed_default_variants(self.embedder)
+            store_key = (
+                compute_restaurant_scope_key(receipt.merchant, receipt.address)
+                if store_type == "restaurant"
+                else normalize_chain_name(receipt.merchant).lower()
+            )
+            restaurant_scope_key = store_key if store_type == "restaurant" else None
+            catalog = self.repo.list_catalog_variants()
+            alias_map = self.repo.get_store_alias_map(store_key)
+
+            updates: list[tuple[int, NormalizedItemResult]] = []
+            for item in receipt.line_items:
+                if item.id is None:
+                    continue
+                res = normalize_line_item(
+                    item.name,
+                    item_type=store_type,
+                    store_key=store_key,
+                    restaurant_scope_key=restaurant_scope_key,
+                    catalog=catalog,
+                    store_aliases=alias_map,
+                    embedder=self.embedder,
+                )
+                if (
+                    res.matched_via == "restaurant_menu"
+                    and res.variant_id is None
+                    and res.canonical_name is not None
+                ):
+                    created_var = self.repo.get_or_create_canonical_variant(
+                        canonical_name=res.canonical_name,
+                        item_type="restaurant",
+                        parent_category=res.parent_category,
+                        subcategory=res.subcategory,
+                        restaurant_scope_key=restaurant_scope_key,
+                        size_value=res.size_value,
+                        size_unit=res.size_unit,
+                        embedder=self.embedder,
+                    )
+                    res = replace(res, variant_id=created_var.id)
+                    catalog = self.repo.list_catalog_variants()
+                updates.append((item.id, res))
+
+            updated = self.repo.apply_receipt_normalization(
+                receipt.id,
+                store_type=store_type,
+                normalization_failed=False,
+                normalization_error=None,
+                item_updates=updates,
+            )
+            return updated or receipt
+        except Exception as exc:
+            err_msg = str(exc) or exc.__class__.__name__
+            failed_updates = [
+                (
+                    item.id,
+                    NormalizedItemResult(
+                        variant_id=None,
+                        canonical_name=None,
+                        item_type=store_type,
+                        normalization_status="failed",
+                        parent_category=None,
+                        subcategory=None,
+                        restaurant_scope_key=None,
+                        size_value=None,
+                        size_unit=None,
+                        confidence=0.0,
+                        matched_via="error",
+                    ),
+                )
+                for item in receipt.line_items
+                if item.id is not None
+            ]
+            updated = self.repo.apply_receipt_normalization(
+                receipt.id,
+                store_type=store_type,
+                normalization_failed=True,
+                normalization_error=err_msg,
+                item_updates=failed_updates,
+            )
+            return updated or receipt
 
     def _process_image(
         self,
@@ -606,7 +713,7 @@ class ReceiptPipeline:
             if existing := self.repo.find_by_sha256(sha256):
                 return existing, False
             raise
-        return created, True
+        return self._normalize_saved_receipt(created), True
 
     def retake(
         self,
@@ -664,7 +771,7 @@ class ReceiptPipeline:
 
         if prev.image_path != image_path and self.repo.find_by_sha256(prev.image_sha256) is None:
             self.file_store.delete(prev.image_path)
-        return updated
+        return self._normalize_saved_receipt(updated)
 
     def read_media(self, receipt_id: int) -> tuple[ReceiptOut, bytes]:
         receipt = self.repo.get(receipt_id)
@@ -708,16 +815,19 @@ class ReceiptPipeline:
             if current is None:
                 raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
             return current
-        return updated
+        return self._normalize_saved_receipt(updated)
 
     def get_highlights(self, receipt_id: int) -> ReceiptHighlightsOut:
         receipt, image_bytes = self.read_media(receipt_id)
         local_provider = self.registry.providers.get("ocria-nano")
         if receipt.mime_type == "application/pdf":
             if local_provider is not None and hasattr(local_provider, "extract_highlights"):
-                img_w, img_h, raw_boxes = local_provider.extract_highlights(
-                    image_bytes, mime_type="application/pdf"
-                )
+                try:
+                    img_w, img_h, raw_boxes = local_provider.extract_highlights(
+                        image_bytes, mime_type="application/pdf"
+                    )
+                except Exception:
+                    img_w, img_h, raw_boxes = 0, 0, []
             else:
                 img_w, img_h, raw_boxes = 0, 0, []
         else:

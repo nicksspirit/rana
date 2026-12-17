@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import sqlite3
 import threading
 from collections.abc import Iterator, Mapping, Sequence
@@ -12,17 +13,29 @@ from typing import Any
 
 from PIL import Image, UnidentifiedImageError
 
+from rana.normalize import (
+    SEED_VARIANTS,
+    CatalogVariant,
+    EmbeddingProvider,
+    NormalizedItemResult,
+    flatten_hierarchy,
+    normalize_shorthand_key,
+)
 from rana.schemas import (
     BatchCountsOut,
     BatchItemOut,
     BatchItemStatus,
     BatchOut,
     BatchStatus,
+    CanonicalVariantOut,
     ChunkRecord,
+    ItemType,
     LineItem,
+    ParentHierarchyOut,
     ReceiptExtraction,
     ReceiptOut,
     ReceiptStatus,
+    StoreAliasOut,
 )
 
 
@@ -49,8 +62,10 @@ def validate_media_bytes(
     if not data:
         raise UnsupportedMediaError("Empty file; only JPEG, PNG, and PDF files are supported.")
 
+    normalized_ct = content_type.split(";", 1)[0].strip().lower() if content_type else None
+
     if data[:5] == b"%PDF-":
-        if content_type and content_type.lower() not in _ALLOWED_PDF_CONTENT_TYPES:
+        if normalized_ct and normalized_ct not in _ALLOWED_PDF_CONTENT_TYPES:
             raise UnsupportedMediaError(
                 f"Content-Type {content_type!r} does not match application/pdf."
             )
@@ -76,8 +91,8 @@ def validate_media_bytes(
         )
 
     expected_mime, ext = _ALLOWED_IMAGE_FORMATS[fmt]
-    if content_type and content_type.lower() not in {expected_mime, "image/jpg"}:
-        if content_type.lower() not in {"application/octet-stream"}:
+    if normalized_ct and normalized_ct not in {expected_mime, "image/jpg"}:
+        if normalized_ct not in {"application/octet-stream"}:
             raise UnsupportedMediaError(f"Content-Type {content_type!r} does not match {expected_mime}.")
 
     return expected_mime, ext
@@ -238,6 +253,7 @@ _RECEIPTS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("ocr_confidence", "REAL"),
     ("low_confidence", "INTEGER NOT NULL DEFAULT 0"),
     ("low_confidence_reason", "TEXT"),
+    ("store_type", "TEXT NOT NULL DEFAULT 'other'"),
     ("normalization_failed", "INTEGER NOT NULL DEFAULT 0"),
     ("normalization_error", "TEXT"),
     ("normalized_address", "TEXT"),
@@ -322,12 +338,21 @@ def _row_to_receipt_out(
         raw_text=row["raw_text"],
         line_items=[
             LineItem(
+                id=int(r["id"]) if r["id"] is not None else None,
+                position=int(r["position"] or 0),
                 name=r["name"],
                 price=r["price"],
                 quantity=r["quantity"],
                 unit=r["unit"],
                 raw_line=r["raw_line"],
                 chunk_index=r["chunk_index"],
+                variant_id=int(r["variant_id"]) if r["variant_id"] is not None else None,
+                canonical_name=r["canonical_name"],
+                item_type=r["item_type"] or "other",
+                normalization_status=r["normalization_status"] or "pending",
+                parent_category=r["parent_category"],
+                subcategory=r["subcategory"],
+                restaurant_scope_key=r["restaurant_scope_key"],
             )
             for r in item_rows
         ],
@@ -347,6 +372,9 @@ def _row_to_receipt_out(
             )
             for r in chunk_rows
         ],
+        store_type=row["store_type"] or "other",
+        normalization_failed=bool(row["normalization_failed"]),
+        normalization_error=row["normalization_error"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -394,7 +422,7 @@ class ReceiptRepository:
     def _build_receipt_out(self, conn: sqlite3.Connection, row: sqlite3.Row, *, duplicate: bool = False) -> ReceiptOut:
         rid = int(row["id"])
         item_rows = conn.execute(
-            "SELECT name, price, quantity, unit, raw_line, chunk_index FROM line_items WHERE receipt_id = ? ORDER BY position ASC",
+            "SELECT * FROM line_items WHERE receipt_id = ? ORDER BY position ASC",
             (rid,),
         ).fetchall()
         chunk_rows = conn.execute(
@@ -412,10 +440,30 @@ class ReceiptRepository:
         chunks: Sequence[ChunkRecord],
     ) -> None:
         conn.executemany(
-            "INSERT INTO line_items (receipt_id, position, name, price, quantity, unit, raw_line, chunk_index) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO line_items ("
+            "receipt_id, position, name, ocr_name, price, ocr_price, quantity, unit, raw_line, chunk_index, "
+            "variant_id, canonical_name, item_type, normalization_status, parent_category, subcategory, restaurant_scope_key"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
-                (receipt_id, idx, it.name, it.price, it.quantity, it.unit, it.raw_line, it.chunk_index)
+                (
+                    receipt_id,
+                    idx,
+                    it.name,
+                    it.name,
+                    it.price,
+                    it.price,
+                    it.quantity,
+                    it.unit,
+                    it.raw_line,
+                    it.chunk_index,
+                    it.variant_id,
+                    it.canonical_name,
+                    it.item_type,
+                    it.normalization_status,
+                    it.parent_category,
+                    it.subcategory,
+                    it.restaurant_scope_key,
+                )
                 for idx, it in enumerate(items)
             ],
         )
@@ -456,8 +504,7 @@ class ReceiptRepository:
             ids = [int(r["id"]) for r in rows]
             placeholders = ",".join("?" for _ in ids)
             item_rows = conn.execute(
-                f"SELECT receipt_id, name, price, quantity, unit, raw_line, chunk_index "
-                f"FROM line_items WHERE receipt_id IN ({placeholders}) ORDER BY receipt_id, position ASC",
+                f"SELECT * FROM line_items WHERE receipt_id IN ({placeholders}) ORDER BY receipt_id, position ASC",
                 ids,
             ).fetchall()
             chunk_rows = conn.execute(
@@ -500,9 +547,9 @@ class ReceiptRepository:
                 INSERT INTO receipts (
                     status, unreadable_reason, image_path, image_size_bytes, image_sha256, mime_type,
                     provider, fallback_from, enrichment_error, merchant, address, receipt_date,
-                    subtotal, tax, fees, total, card_last4, raw_text,
+                    subtotal, tax, fees, total, ocr_total, card_last4, raw_text,
                     chunks_total, chunks_succeeded, chunks_failed, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     status,
@@ -520,6 +567,7 @@ class ReceiptRepository:
                     extraction.subtotal,
                     extraction.tax,
                     extraction.fees,
+                    extraction.total,
                     extraction.total,
                     extraction.card_last4,
                     extraction.raw_text,
@@ -564,7 +612,7 @@ class ReceiptRepository:
                     status = ?, unreadable_reason = ?, image_path = ?, image_size_bytes = ?,
                     image_sha256 = ?, mime_type = ?, provider = ?, fallback_from = ?,
                     enrichment_error = ?, merchant = ?, address = ?, receipt_date = ?,
-                    subtotal = ?, tax = ?, fees = ?, total = ?, card_last4 = ?, raw_text = ?,
+                    subtotal = ?, tax = ?, fees = ?, total = ?, ocr_total = ?, card_last4 = ?, raw_text = ?,
                     chunks_total = ?, chunks_succeeded = ?, chunks_failed = ?, updated_at = ?
                 WHERE id = ?
                 """,
@@ -584,6 +632,7 @@ class ReceiptRepository:
                     extraction.subtotal,
                     extraction.tax,
                     extraction.fees,
+                    extraction.total,
                     extraction.total,
                     extraction.card_last4,
                     extraction.raw_text,
@@ -631,6 +680,7 @@ class ReceiptRepository:
                 extraction.tax,
                 extraction.fees,
                 extraction.total,
+                extraction.total,
                 extraction.card_last4,
                 extraction.raw_text,
                 chunks_total,
@@ -646,7 +696,7 @@ class ReceiptRepository:
                 UPDATE receipts SET
                     status = ?, unreadable_reason = ?, provider = ?, fallback_from = ?,
                     enrichment_error = ?, merchant = ?, address = ?, receipt_date = ?,
-                    subtotal = ?, tax = ?, fees = ?, total = ?, card_last4 = ?, raw_text = ?,
+                    subtotal = ?, tax = ?, fees = ?, total = ?, ocr_total = ?, card_last4 = ?, raw_text = ?,
                     chunks_total = ?, chunks_succeeded = ?, chunks_failed = ?, updated_at = ?
                 {where_clause}
                 """,
@@ -739,6 +789,15 @@ class ReceiptRepository:
                     "UPDATE batch_jobs SET status = 'queued', updated_at = ? WHERE id = ?",
                     (now, bid),
                 )
+            dangling = conn.execute(
+                """
+                SELECT id FROM batch_jobs
+                WHERE status IN ('queued', 'running')
+                  AND id NOT IN (SELECT DISTINCT batch_id FROM batch_items WHERE status IN ('pending', 'processing'))
+                """
+            ).fetchall()
+            for r in dangling:
+                self._finalize_batch_status_conn(conn, int(r["id"]), now)
             return batch_ids
 
     def mark_batch_resumed(self, batch_id: int) -> BatchOut | None:
@@ -760,6 +819,8 @@ class ReceiptRepository:
                     "UPDATE batch_jobs SET status = 'queued', updated_at = ? WHERE id = ?",
                     (now, batch_id),
                 )
+            elif row["status"] in {"queued", "running"}:
+                self._finalize_batch_status_conn(conn, batch_id, now)
             row = conn.execute("SELECT * FROM batch_jobs WHERE id = ?", (batch_id,)).fetchone()
             item_rows = conn.execute(
                 "SELECT * FROM batch_items WHERE batch_id = ? ORDER BY position ASC",
@@ -777,10 +838,12 @@ class ReceiptRepository:
             if row is None:
                 return None
             item_id = int(row["id"])
-            conn.execute(
-                "UPDATE batch_items SET status = 'processing', updated_at = ? WHERE id = ?",
+            cur = conn.execute(
+                "UPDATE batch_items SET status = 'processing', updated_at = ? WHERE id = ? AND status = 'pending'",
                 (now, item_id),
             )
+            if cur.rowcount == 0:
+                return None
             conn.execute(
                 "UPDATE batch_jobs SET status = 'running', updated_at = ? WHERE id = ?",
                 (now, batch_id),
@@ -816,27 +879,309 @@ class ReceiptRepository:
                 (status, attempts, receipt_id, reason, now, item_id),
             )
 
+    def _finalize_batch_status_conn(self, conn: sqlite3.Connection, batch_id: int, now: str) -> BatchStatus:
+        item_rows = conn.execute(
+            "SELECT status FROM batch_items WHERE batch_id = ?",
+            (batch_id,),
+        ).fetchall()
+        counts = _summarize_batch_counts(item_rows)
+        if counts.pending > 0:
+            status: BatchStatus = "running"
+        elif counts.failed > 0 and counts.succeeded == 0 and counts.duplicates == 0:
+            status = "failed"
+        elif counts.failed > 0 or counts.unreadable > 0:
+            status = "completed_with_errors"
+        else:
+            status = "completed"
+        conn.execute(
+            "UPDATE batch_jobs SET status = ?, updated_at = ? WHERE id = ?",
+            (status, now, batch_id),
+        )
+        return status
+
     def finalize_batch_status(self, batch_id: int) -> BatchStatus:
         now = _utc_now()
         with self._connect() as conn:
-            item_rows = conn.execute(
-                "SELECT status FROM batch_items WHERE batch_id = ?",
-                (batch_id,),
+            return self._finalize_batch_status_conn(conn, batch_id, now)
+
+    # --- M3: Semantic Normalization, Canonical Variants & Store Aliases ---
+
+    def seed_default_variants(self, embedder: EmbeddingProvider) -> None:
+        now = _utc_now()
+        with self._connect() as conn:
+            existing_count = conn.execute("SELECT COUNT(*) FROM canonical_variants").fetchone()[0]
+            if existing_count > 0:
+                return
+            vecs = embedder.embed([spec.canonical_name for spec in SEED_VARIANTS])
+            for spec, vec in zip(SEED_VARIANTS, vecs):
+                parent, sub = flatten_hierarchy((spec.parent_category, spec.subcategory))
+                cur = conn.execute(
+                    """
+                    INSERT INTO canonical_variants (
+                        canonical_name, item_type, parent_category, subcategory,
+                        restaurant_scope_key, size_value, size_unit, embedding_model,
+                        embedding_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        spec.canonical_name,
+                        spec.item_type,
+                        parent,
+                        sub,
+                        spec.size_value,
+                        spec.size_unit,
+                        embedder.model_name,
+                        json.dumps(list(vec)),
+                        now,
+                        now,
+                    ),
+                )
+                vid = int(cur.lastrowid)
+                for alias_raw in spec.aliases:
+                    shorthand_norm = normalize_shorthand_key(alias_raw)
+                    if not shorthand_norm:
+                        continue
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO store_aliases (
+                            store_key, shorthand_norm, shorthand_raw, variant_id, source, created_at
+                        ) VALUES (?, ?, ?, ?, 'seed', ?)
+                        """,
+                        ("*", shorthand_norm, alias_raw, vid, now),
+                    )
+
+    def list_catalog_variants(self) -> list[CatalogVariant]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM canonical_variants ORDER BY id ASC").fetchall()
+            out: list[CatalogVariant] = []
+            for r in rows:
+                emb_raw = r["embedding_json"]
+                emb = tuple(float(x) for x in json.loads(emb_raw)) if emb_raw else ()
+                out.append(
+                    CatalogVariant(
+                        id=int(r["id"]),
+                        canonical_name=r["canonical_name"],
+                        item_type=r["item_type"],
+                        parent_category=r["parent_category"],
+                        subcategory=r["subcategory"],
+                        restaurant_scope_key=r["restaurant_scope_key"],
+                        size_value=r["size_value"],
+                        size_unit=r["size_unit"],
+                        embedding=emb,
+                    )
+                )
+            return out
+
+    def list_canonical_variants(
+        self,
+        *,
+        item_type: ItemType | None = None,
+        parent_category: str | None = None,
+    ) -> list[CanonicalVariantOut]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if item_type is not None:
+            clauses.append("item_type = ?")
+            params.append(item_type)
+        if parent_category is not None:
+            clauses.append("LOWER(parent_category) = LOWER(?)")
+            params.append(parent_category)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM canonical_variants {where} ORDER BY parent_category ASC, canonical_name ASC",
+                params,
             ).fetchall()
-            counts = _summarize_batch_counts(item_rows)
-            if counts.pending > 0:
-                status: BatchStatus = "running"
-            elif counts.failed > 0 and counts.succeeded == 0 and counts.duplicates == 0:
-                status = "failed"
-            elif counts.failed > 0 or counts.unreadable > 0:
-                status = "completed_with_errors"
-            else:
-                status = "completed"
-            conn.execute(
-                "UPDATE batch_jobs SET status = ?, updated_at = ? WHERE id = ?",
-                (status, now, batch_id),
+            return [_row_to_variant_out(r) for r in rows]
+
+    def get_or_create_canonical_variant(
+        self,
+        *,
+        canonical_name: str,
+        item_type: ItemType,
+        parent_category: str | None,
+        subcategory: str | None,
+        restaurant_scope_key: str | None,
+        size_value: float | None,
+        size_unit: str | None,
+        embedder: EmbeddingProvider,
+    ) -> CanonicalVariantOut:
+        clean_name = canonical_name.strip()
+        if not clean_name:
+            raise ValueError("canonical_name cannot be empty")
+        parent, sub = flatten_hierarchy((parent_category, subcategory))
+        scope = restaurant_scope_key if item_type == "restaurant" else None
+        now = _utc_now()
+        with self._connect() as conn:
+            existing = conn.execute(
+                """
+                SELECT * FROM canonical_variants
+                WHERE LOWER(canonical_name) = LOWER(?) AND COALESCE(restaurant_scope_key, '') = COALESCE(?, '')
+                """,
+                (clean_name, scope),
+            ).fetchone()
+            if existing is not None:
+                return _row_to_variant_out(existing)
+            vec = embedder.embed([clean_name])[0]
+            cur = conn.execute(
+                """
+                INSERT INTO canonical_variants (
+                    canonical_name, item_type, parent_category, subcategory,
+                    restaurant_scope_key, size_value, size_unit, embedding_model,
+                    embedding_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clean_name,
+                    item_type,
+                    parent,
+                    sub,
+                    scope,
+                    size_value,
+                    size_unit,
+                    embedder.model_name,
+                    json.dumps(list(vec)),
+                    now,
+                    now,
+                ),
             )
-            return status
+            row = conn.execute(
+                "SELECT * FROM canonical_variants WHERE id = ?",
+                (int(cur.lastrowid),),
+            ).fetchone()
+            return _row_to_variant_out(row)
+
+    def list_parent_hierarchies(
+        self, *, item_type: ItemType | None = None
+    ) -> list[ParentHierarchyOut]:
+        variants = self.list_canonical_variants(item_type=item_type)
+        grouped: dict[tuple[str, ItemType], list[CanonicalVariantOut]] = {}
+        for v in variants:
+            parent = v.parent_category or "Uncategorized"
+            grouped.setdefault((parent, v.item_type), []).append(v)
+        out: list[ParentHierarchyOut] = []
+        for (parent, itype), group in sorted(grouped.items(), key=lambda kv: (kv[0][0].lower(), kv[0][1])):
+            subs = sorted({v.subcategory for v in group if v.subcategory})
+            out.append(
+                ParentHierarchyOut(
+                    parent_category=parent,
+                    item_type=itype,
+                    subcategories=subs,
+                    variants=group,
+                )
+            )
+        return out
+
+    def get_store_alias_map(self, store_key: str) -> dict[tuple[str, str], int]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT store_key, shorthand_norm, variant_id FROM store_aliases WHERE store_key IN (?, '*')",
+                (store_key,),
+            ).fetchall()
+            # Store-specific alias takes precedence over global '*' seed alias
+            mapping: dict[tuple[str, str], int] = {}
+            for r in rows:
+                if r["store_key"] == "*":
+                    mapping[(store_key, r["shorthand_norm"])] = int(r["variant_id"])
+            for r in rows:
+                if r["store_key"] != "*":
+                    mapping[(r["store_key"], r["shorthand_norm"])] = int(r["variant_id"])
+            return mapping
+
+    def list_store_aliases(self) -> list[StoreAliasOut]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT a.*, v.canonical_name, v.item_type, v.parent_category, v.subcategory, v.restaurant_scope_key
+                FROM store_aliases a
+                JOIN canonical_variants v ON v.id = a.variant_id
+                ORDER BY a.id DESC
+                """
+            ).fetchall()
+            return [_row_to_store_alias_out(r) for r in rows]
+
+    def upsert_store_alias(
+        self,
+        *,
+        store_key: str,
+        shorthand_raw: str,
+        variant_id: int,
+        source: str = "manual",
+    ) -> StoreAliasOut:
+        shorthand_norm = normalize_shorthand_key(shorthand_raw)
+        if not shorthand_norm:
+            raise ValueError("shorthand_raw must contain searchable text")
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO store_aliases (store_key, shorthand_norm, shorthand_raw, variant_id, source, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(store_key, shorthand_norm)
+                DO UPDATE SET shorthand_raw = excluded.shorthand_raw, variant_id = excluded.variant_id, source = excluded.source
+                """,
+                (store_key, shorthand_norm, shorthand_raw.strip(), variant_id, source, now),
+            )
+            row = conn.execute(
+                """
+                SELECT a.*, v.canonical_name, v.item_type, v.parent_category, v.subcategory, v.restaurant_scope_key
+                FROM store_aliases a
+                JOIN canonical_variants v ON v.id = a.variant_id
+                WHERE a.store_key = ? AND a.shorthand_norm = ?
+                """,
+                (store_key, shorthand_norm),
+            ).fetchone()
+            return _row_to_store_alias_out(row)
+
+    def delete_store_alias(self, alias_id: int) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM store_aliases WHERE id = ?", (alias_id,))
+            return cur.rowcount > 0
+
+    def apply_receipt_normalization(
+        self,
+        receipt_id: int,
+        *,
+        store_type: ItemType,
+        normalization_failed: bool,
+        normalization_error: str | None,
+        item_updates: Sequence[tuple[int, NormalizedItemResult]],
+    ) -> ReceiptOut | None:
+        now = _utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                """
+                UPDATE receipts
+                SET store_type = ?, normalization_failed = ?, normalization_error = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (store_type, 1 if normalization_failed else 0, normalization_error, now, receipt_id),
+            )
+            for item_id, res in item_updates:
+                conn.execute(
+                    """
+                    UPDATE line_items
+                    SET variant_id = ?, canonical_name = ?, item_type = ?, normalization_status = ?,
+                        parent_category = ?, subcategory = ?, restaurant_scope_key = ?
+                    WHERE id = ? AND receipt_id = ?
+                    """,
+                    (
+                        res.variant_id,
+                        res.canonical_name,
+                        res.item_type,
+                        res.normalization_status,
+                        res.parent_category,
+                        res.subcategory,
+                        res.restaurant_scope_key,
+                        item_id,
+                        receipt_id,
+                    ),
+                )
+            updated = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+            return self._build_receipt_out(conn, updated)
 
 
 def _row_to_batch_item(row: Mapping[str, Any]) -> BatchItemOut:
@@ -887,4 +1232,37 @@ def _row_to_batch_out(row: Mapping[str, Any], item_rows: Sequence[Mapping[str, A
         items=items,
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+    )
+
+
+def _row_to_variant_out(row: Mapping[str, Any]) -> CanonicalVariantOut:
+    return CanonicalVariantOut(
+        id=int(row["id"]),
+        canonical_name=row["canonical_name"],
+        item_type=row["item_type"],
+        parent_category=row["parent_category"],
+        subcategory=row["subcategory"],
+        restaurant_scope_key=row["restaurant_scope_key"],
+        size_value=row["size_value"],
+        size_unit=row["size_unit"],
+        embedding_model=row["embedding_model"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _row_to_store_alias_out(row: Mapping[str, Any]) -> StoreAliasOut:
+    return StoreAliasOut(
+        id=int(row["id"]),
+        store_key=row["store_key"],
+        shorthand_norm=row["shorthand_norm"],
+        shorthand_raw=row["shorthand_raw"],
+        variant_id=int(row["variant_id"]),
+        canonical_name=row["canonical_name"],
+        item_type=row["item_type"],
+        parent_category=row["parent_category"],
+        subcategory=row["subcategory"],
+        restaurant_scope_key=row["restaurant_scope_key"],
+        source=row["source"],
+        created_at=row["created_at"],
     )

@@ -8,6 +8,8 @@ from PIL import Image, ImageFilter, ImageStat, UnidentifiedImageError
 
 from rana.schemas import ReceiptExtraction
 
+NON_RECEIPT_REASON = "Could not identify merchant, line items, or total."
+
 
 @dataclass(frozen=True)
 class ImageQualityMetrics:
@@ -71,6 +73,6 @@ def assess_extraction_readability(
         return False, "OCR extracted too little readable text."
 
     if extraction.total is None and not extraction.line_items and not extraction.merchant:
-        return False, "Could not identify merchant, line items, or total."
+        return False, NON_RECEIPT_REASON
 
     return True, None
