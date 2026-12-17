@@ -29,9 +29,11 @@ const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 const state = {
   receipts: [],
   providers: [],
+  batches: [],
   filter: "all",
   activeReceiptId: null,
   deferredInstallPrompt: null,
+  batchPollTimer: null,
 };
 
 let detailRenderSeq = 0;
@@ -83,6 +85,13 @@ const els =
         modalCloseBtn: document.getElementById("modal-close-btn"),
         retakeCameraInput: document.getElementById("retake-camera-input"),
         retakeFileInput: document.getElementById("retake-file-input"),
+        batchForm: document.getElementById("batch-form"),
+        batchFolderInput: document.getElementById("batch-folder-input"),
+        batchStartBtn: document.getElementById("batch-start-btn"),
+        batchRefreshBtn: document.getElementById("batch-refresh-btn"),
+        batchList: document.getElementById("batch-list"),
+        batchEmpty: document.getElementById("batch-empty"),
+        batchSummaryMeta: document.getElementById("batch-summary-meta"),
       }
     : {};
 
@@ -178,6 +187,14 @@ export function isLikelySupportedImage(file) {
   return false;
 }
 
+export function isSupportedReceiptFile(file) {
+  if (isLikelySupportedImage(file)) return true;
+  if (!file) return false;
+  if (file.type === "application/pdf" || file.type === "application/x-pdf") return true;
+  if (!file.type && /\.pdf$/i.test(file.name || "")) return true;
+  return false;
+}
+
 const queue = new OfflineCaptureQueue({
   onSynced(receipt) {
     const label = receipt.merchant || `Receipt #${receipt.id}`;
@@ -208,16 +225,16 @@ async function handleFiles(fileList) {
       continue;
     }
 
-    const supported = isLikelySupportedImage(file);
-    if (!supported) {
+    const canAutoCrop = isLikelySupportedImage(file);
+    if (!isSupportedReceiptFile(file)) {
       showToast(
-        `${file.name || "File"} is not a JPG or PNG image. Queuing for server check`,
+        `${file.name || "File"} is not a JPG, PNG, or PDF. Queuing for server check`,
         "warn"
       );
     }
 
     let croppedBlob = null;
-    if (supported && cropEnabled) {
+    if (canAutoCrop && cropEnabled) {
       const cropRes = await autoCropReceipt(file, { enabled: true });
       if (cropRes.didCrop && cropRes.croppedBlob) {
         croppedBlob = cropRes.croppedBlob;
@@ -590,8 +607,13 @@ function renderReceiptDetail(receipt) {
     </details>
   `;
 
+  const isPdf = receipt.mime_type === "application/pdf";
   const baseImgUrl = receipt.image_url || `/api/receipts/${receipt.id}/image`;
-  const imgUrl = `${baseImgUrl}?v=${encodeURIComponent(receipt.updated_at || Date.now())}`;
+  const previewBase = isPdf ? `/api/receipts/${receipt.id}/preview` : baseImgUrl;
+  const imgUrl = `${previewBase}?v=${encodeURIComponent(receipt.updated_at || Date.now())}`;
+  const pdfLinkHtml = isPdf
+    ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(baseImgUrl)}" target="_blank" rel="noopener">Open PDF</a>`
+    : "";
 
   els.detailBody.innerHTML = `
     ${banners.join("")}
@@ -621,15 +643,18 @@ function renderReceiptDetail(receipt) {
     <div class="detail-grid">
       <div class="photo-panel">
         <div class="photo-panel-bar">
-          <span class="subsection-title">Receipt photo</span>
-          <button class="btn btn-secondary btn-sm" type="button" id="detail-highlights-btn" aria-pressed="false">
-            ${ICONS.scan}
-            <span id="detail-highlights-label">Show scan highlights</span>
-          </button>
+          <span class="subsection-title">${isPdf ? "Receipt PDF" : "Receipt photo"}</span>
+          <div class="photo-panel-actions">
+            ${pdfLinkHtml}
+            <button class="btn btn-secondary btn-sm" type="button" id="detail-highlights-btn" aria-pressed="false">
+              ${ICONS.scan}
+              <span id="detail-highlights-label">Show scan highlights</span>
+            </button>
+          </div>
         </div>
         <div class="photo-stage">
           <div class="photo-overlay-wrap">
-            <img class="detail-image" src="${escapeHtml(imgUrl)}" alt="Receipt #${receipt.id}">
+            <img class="detail-image" src="${escapeHtml(imgUrl)}" alt="Receipt #${receipt.id}" onerror="this.hidden=true">
             <div class="hl-layer" id="detail-hl-layer" hidden></div>
           </div>
         </div>
@@ -984,7 +1009,164 @@ function bindEvents() {
   els.retakeCameraInput.addEventListener("change", (e) => void handleRetakeFile(e.target.files?.[0]));
   els.retakeFileInput.addEventListener("change", (e) => void handleRetakeFile(e.target.files?.[0]));
 
+  if (els.batchForm) {
+    els.batchForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      void startBatchImport();
+    });
+  }
+  if (els.batchRefreshBtn) {
+    els.batchRefreshBtn.addEventListener("click", () => void loadBatches());
+  }
+  if (els.batchList) {
+    els.batchList.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-resume-batch]");
+      if (!btn) return;
+      const batchId = Number(btn.dataset.resumeBatch);
+      if (batchId) void resumeBatchImport(batchId);
+    });
+  }
+
   queue.on("change", (e) => renderQueue(e.detail?.items || []));
+}
+
+function batchStatusTone(status) {
+  if (status === "completed") return "ok";
+  if (status === "failed") return "err";
+  if (status === "completed_with_errors") return "warn";
+  return "pending";
+}
+
+function renderBatches() {
+  if (!els.batchList || !els.batchEmpty) return;
+  const batches = state.batches || [];
+  els.batchEmpty.hidden = batches.length > 0;
+  if (els.batchSummaryMeta) {
+    const active = batches.filter((b) => b.status === "queued" || b.status === "running").length;
+    els.batchSummaryMeta.textContent = active
+      ? `${active} running`
+      : batches.length
+      ? `${batches.length} job${batches.length === 1 ? "" : "s"}`
+      : "Folder queue";
+  }
+
+  els.batchList.innerHTML = batches
+    .map((batch) => {
+      const c = batch.counts || {};
+      const canResume = c.pending > 0 || batch.status === "queued";
+      const issueItems = (batch.items || []).filter(
+        (it) => it.status === "failed" || it.status === "unreadable" || it.status === "skipped"
+      );
+      const issuesHtml = issueItems.length
+        ? `<details class="collapsible batch-items-details">
+             <summary>${issueItems.length} skipped / unreadable / failed</summary>
+             <ul class="batch-items-list">
+               ${issueItems
+                 .map(
+                   (it) =>
+                     `<li><span class="tag tag-${batchStatusTone(it.status)}">${escapeHtml(it.status)}</span> <span class="mono">${escapeHtml(it.filename)}</span> — ${escapeHtml(it.reason || "No detail")}</li>`
+                 )
+                 .join("")}
+             </ul>
+           </details>`
+        : "";
+      return `
+        <article class="batch-card">
+          <div class="batch-card-top">
+            <div>
+              <span class="mono">#${batch.id}</span>
+              <span class="batch-folder">${escapeHtml(batch.folder_path)}</span>
+            </div>
+            <div class="batch-card-actions">
+              <span class="tag tag-${batchStatusTone(batch.status)}">${escapeHtml(batch.status)}</span>
+              ${
+                canResume
+                  ? `<button class="btn btn-secondary btn-sm" type="button" data-resume-batch="${batch.id}">Resume</button>`
+                  : ""
+              }
+            </div>
+          </div>
+          <div class="batch-counts mono-meta">
+            <span>${c.processed ?? 0}/${c.total ?? 0} processed</span>
+            <span>ok: ${c.succeeded ?? 0}</span>
+            <span>dup: ${c.duplicates ?? 0}</span>
+            <span>skip: ${c.skipped ?? 0}</span>
+            <span>unreadable: ${c.unreadable ?? 0}</span>
+            <span>failed: ${c.failed ?? 0}</span>
+          </div>
+          ${issuesHtml}
+        </article>
+      `;
+    })
+    .join("");
+}
+
+function scheduleBatchPoll() {
+  const hasActive = (state.batches || []).some(
+    (b) => b.status === "queued" || b.status === "running"
+  );
+  if (hasActive && !state.batchPollTimer) {
+    state.batchPollTimer = setTimeout(async () => {
+      state.batchPollTimer = null;
+      await loadBatches();
+      await refreshReceipts();
+    }, 1500);
+  }
+}
+
+async function loadBatches() {
+  try {
+    const res = await fetch("/api/batches");
+    if (!res.ok) return;
+    const data = await res.json();
+    state.batches = data.batches || [];
+    renderBatches();
+    scheduleBatchPoll();
+  } catch {
+    // Ignore offline errors for batch list.
+  }
+}
+
+async function startBatchImport() {
+  const folderPath = (els.batchFolderInput?.value || "").trim();
+  if (!folderPath) {
+    showToast("Enter a local folder path to start a batch", "warn");
+    return;
+  }
+  const provider = els.providerSelect?.value || null;
+  if (els.batchStartBtn) els.batchStartBtn.disabled = true;
+  try {
+    const res = await fetch("/api/batches", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ folder_path: folderPath, provider }),
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => null);
+      throw new Error(errBody?.detail || `Batch failed (HTTP ${res.status})`);
+    }
+    const batch = await res.json();
+    showToast(`Started batch #${batch.id} (${batch.counts?.total ?? 0} files)`, "ok");
+    await loadBatches();
+  } catch (err) {
+    showToast(err.message, "err");
+  } finally {
+    if (els.batchStartBtn) els.batchStartBtn.disabled = false;
+  }
+}
+
+async function resumeBatchImport(batchId) {
+  try {
+    const res = await fetch(`/api/batches/${batchId}/resume`, { method: "POST" });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => null);
+      throw new Error(errBody?.detail || `Resume failed (HTTP ${res.status})`);
+    }
+    showToast(`Resumed batch #${batchId}`, "ok");
+    await loadBatches();
+  } catch (err) {
+    showToast(err.message, "err");
+  }
 }
 
 async function init() {
@@ -1008,7 +1190,7 @@ async function init() {
   renderQueue(items);
   queue.startAutoSync();
 
-  await Promise.all([loadProviders(), refreshReceipts()]);
+  await Promise.all([loadProviders(), refreshReceipts(), loadBatches()]);
   if (navigator.onLine) {
     void queue.checkHealthAndFlush();
   }

@@ -22,6 +22,9 @@ dependencies = [
 dev = [
     "pytest>=8",
 ]
+s3 = [
+    "boto3>=1.34",
+]
 
 [build-system]
 requires = ["setuptools>=68"]

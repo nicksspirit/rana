@@ -106,12 +106,12 @@ def test_retake_error_cases_415_404_409(app_factory) -> None:
     r1 = client.post("/api/receipts", files={"file": ("r1.png", img1, "image/png")}).json()
     client.post("/api/receipts", files={"file": ("r2.png", img2, "image/png")})
 
-    # Act & Assert: 415 on PDF
-    pdf_res = client.post(
+    # Act & Assert: 415 on unsupported text file
+    txt_res = client.post(
         f"/api/receipts/{r1['id']}/retake",
-        files={"file": ("doc.pdf", b"%PDF-1.4\n%", "application/pdf")},
+        files={"file": ("doc.txt", b"not an image", "text/plain")},
     )
-    assert pdf_res.status_code == 415
+    assert txt_res.status_code == 415
 
     # 404 on missing receipt id
     missing_res = client.post(

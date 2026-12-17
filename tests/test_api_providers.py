@@ -40,10 +40,9 @@ def test_get_providers_reports_all_registered_providers(tmp_path: Path) -> None:
         image_dir=tmp_path / "images",
     )
     app = create_app(settings=settings)
-    client = TestClient(app)
-
-    # Act
-    res = client.get("/api/providers")
+    with TestClient(app) as client:
+        # Act
+        res = client.get("/api/providers")
 
     # Assert
     assert res.status_code == 200

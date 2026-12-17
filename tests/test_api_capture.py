@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import sqlite3
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -247,10 +248,10 @@ def _make_webp_bytes() -> bytes:
 @pytest.mark.parametrize(
     ("filename", "payload", "content_type"),
     [
-        ("doc.pdf", b"%PDF-1.4\n%fake pdf\n", "application/pdf"),
         ("notes.txt", b"hello world receipt text", "text/plain"),
         ("photo.webp", _make_webp_bytes(), "image/webp"),
         ("fake.jpg", b"%PDF-1.4\npretending to be jpg", "image/jpeg"),
+        ("program.exe", b"MZ\x90\x00not a receipt", "application/octet-stream"),
     ],
 )
 def test_non_jpeg_png_uploads_rejected_with_415(
@@ -648,3 +649,84 @@ def test_real_ocria_nano_highlights_safeway_normalized_and_no_phone_leak(
     assert "590-0543" not in serialized
     assert "590-0411" not in serialized
     assert "(503)" not in serialized
+
+
+def test_corrupt_pdf_persists_as_unreadable_and_preserves_original_bytes(
+    app_factory, real_ocria_provider
+) -> None:
+    # Arrange
+    client, settings, _ = app_factory(providers={"ocria-nano": real_ocria_provider})
+    corrupt_pdf = b"%PDF-1.4\n%corrupt pdf payload without valid xref\n"
+
+    # Act
+    res = client.post(
+        "/api/receipts",
+        files={"file": ("corrupt.pdf", corrupt_pdf, "application/pdf")},
+    )
+
+    # Assert
+    assert res.status_code == 201
+    body = res.json()
+    assert body["status"] == "unreadable"
+    assert body["mime_type"] == "application/pdf"
+    assert body["unreadable_reason"]
+    saved = (settings.image_dir / Path(body["image_path"]).name).read_bytes()
+    assert saved == corrupt_pdf
+
+    img_res = client.get(f"/api/receipts/{body['id']}/image")
+    assert img_res.status_code == 200
+    assert img_res.headers["content-type"] == "application/pdf"
+    assert img_res.content == corrupt_pdf
+
+    prev_res = client.get(f"/api/receipts/{body['id']}/preview")
+    assert prev_res.status_code == 422
+
+
+def test_real_pdf_receipt_intake_preview_and_highlights(
+    app_factory, real_ocria_provider
+) -> None:
+    # Arrange
+    zip_path = Path(__file__).resolve().parent.parent / "data" / "more_sample_reciepts.zip"
+    if not zip_path.is_file():
+        pytest.skip("more_sample_reciepts.zip not available")
+
+    with zipfile.ZipFile(zip_path) as zf:
+        pdf_names = sorted(
+            n
+            for n in zf.namelist()
+            if n.lower().endswith(".pdf") and "__MACOSX" not in n and not Path(n).name.startswith("._")
+        )
+        assert pdf_names
+        pdf_bytes = zf.read(pdf_names[0])
+
+    client, _, _ = app_factory(providers={"ocria-nano": real_ocria_provider})
+
+    # Act
+    up = client.post(
+        "/api/receipts",
+        files={"file": (Path(pdf_names[0]).name, pdf_bytes, "application/pdf")},
+    )
+
+    # Assert
+    assert up.status_code == 201
+    body = up.json()
+    assert body["status"] == "ok"
+    assert body["mime_type"] == "application/pdf"
+    assert body["total"] is not None or len(body["line_items"]) > 0
+
+    img_res = client.get(f"/api/receipts/{body['id']}/image")
+    assert img_res.status_code == 200
+    assert img_res.headers["content-type"] == "application/pdf"
+    assert img_res.content == pdf_bytes
+
+    prev_res = client.get(f"/api/receipts/{body['id']}/preview")
+    assert prev_res.status_code == 200
+    assert prev_res.headers["content-type"] == "image/png"
+    assert prev_res.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+    hl_res = client.get(f"/api/receipts/{body['id']}/highlights")
+    assert hl_res.status_code == 200
+    hl = hl_res.json()
+    assert hl["image_width"] > 0
+    assert hl["image_height"] > 0
+    assert len(hl["boxes"]) > 0

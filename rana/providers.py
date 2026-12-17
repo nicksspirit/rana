@@ -125,6 +125,7 @@ class OcriaNanoProvider:
         self._lock = threading.Lock()
         self._parser: Any = None
         self._highlight_parser: Any = None
+        self._preview_parser: Any = None
 
     def _get_parser(self) -> Any:
         with self._lock:
@@ -147,6 +148,45 @@ class OcriaNanoProvider:
                 )
             return self._highlight_parser
 
+    def _get_preview_parser(self) -> Any:
+        with self._lock:
+            if self._preview_parser is None:
+                from liteparse import LiteParse
+
+                self._preview_parser = LiteParse(
+                    ocr_enabled=False,
+                    extract_screenshots=True,
+                    max_pages=1,
+                    dpi=150,
+                    quiet=True,
+                )
+            return self._preview_parser
+
+    def render_pdf_preview(self, pdf_bytes: bytes) -> bytes:
+        parser = self._get_preview_parser()
+        with self._lock:
+            result = parser.parse(pdf_bytes)
+        screenshots = getattr(result, "screenshots", None) or []
+        if not screenshots:
+            raise ValueError("No preview screenshot generated for PDF")
+        first = screenshots[0]
+        return bytes(first.image_bytes if hasattr(first, "image_bytes") else first)
+
+    def render_pdf_pages(self, pdf_bytes: bytes) -> list[bytes]:
+        from liteparse import LiteParse
+
+        parser = LiteParse(
+            ocr_enabled=False,
+            extract_screenshots=True,
+            dpi=150,
+            quiet=True,
+        )
+        result = parser.parse(pdf_bytes)
+        return [
+            bytes(s.image_bytes if hasattr(s, "image_bytes") else s)
+            for s in (getattr(result, "screenshots", None) or [])
+        ]
+
     def status(self) -> tuple[bool, str]:
         return True, "local CPU, offline"
 
@@ -157,9 +197,15 @@ class OcriaNanoProvider:
         raw_text = (result.text or "").strip()
         return parse_receipt_text(raw_text)
 
-    def extract_highlights(self, image_bytes: bytes) -> tuple[int, int, list[dict[str, Any]]]:
-        with Image.open(io.BytesIO(image_bytes)) as img:
-            img_w, img_h = img.size
+    def extract_highlights(
+        self,
+        image_bytes: bytes,
+        mime_type: str = "image/png",
+    ) -> tuple[int, int, list[dict[str, Any]]]:
+        img_w, img_h = 0, 0
+        if mime_type != "application/pdf":
+            with Image.open(io.BytesIO(image_bytes)) as img:
+                img_w, img_h = img.size
 
         parser = self._get_highlight_parser()
         with self._lock:
@@ -171,6 +217,8 @@ class OcriaNanoProvider:
         page = result.pages[0]
         page_w = float(page.width or 0)
         page_h = float(page.height or 0)
+        if mime_type == "application/pdf":
+            img_w, img_h = int(round(page_w)), int(round(page_h))
         if page_w <= 0 or page_h <= 0:
             return img_w, img_h, []
 

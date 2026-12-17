@@ -9,6 +9,16 @@ from pydantic import BaseModel, Field, field_validator
 
 ReceiptStatus = Literal["ok", "unreadable", "partial"]
 HighlightKind = Literal["merchant", "address", "date", "item", "tax", "total", "text"]
+BatchStatus = Literal["queued", "running", "completed", "completed_with_errors", "failed"]
+BatchItemStatus = Literal[
+    "pending",
+    "processing",
+    "completed",
+    "duplicate",
+    "skipped",
+    "unreadable",
+    "failed",
+]
 
 
 _AMOUNT_STR_RE = re.compile(r"^([+-]?(?:\d+(?:\.\d+)?|\.\d+))(?:\s+[A-Za-z]{1,3})?$")
@@ -132,6 +142,46 @@ class ReceiptHighlightsOut(BaseModel):
     image_width: int
     image_height: int
     boxes: list[HighlightBox] = Field(default_factory=list)
+
+
+class BatchCreateIn(BaseModel):
+    folder_path: str
+    provider: str | None = None
+
+
+class BatchItemOut(BaseModel):
+    id: int
+    batch_id: int
+    position: int
+    file_path: str
+    filename: str
+    status: BatchItemStatus
+    attempts: int = 0
+    receipt_id: int | None = None
+    reason: str | None = None
+    updated_at: str
+
+
+class BatchCountsOut(BaseModel):
+    total: int = 0
+    processed: int = 0
+    succeeded: int = 0
+    duplicates: int = 0
+    skipped: int = 0
+    unreadable: int = 0
+    failed: int = 0
+    pending: int = 0
+
+
+class BatchOut(BaseModel):
+    id: int
+    folder_path: str
+    provider: str | None = None
+    status: BatchStatus
+    counts: BatchCountsOut
+    items: list[BatchItemOut] = Field(default_factory=list)
+    created_at: str
+    updated_at: str
 
 
 def normalize_extraction_dict(data: dict[str, Any]) -> dict[str, Any]:

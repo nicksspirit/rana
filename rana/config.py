@@ -4,6 +4,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from dotenv import load_dotenv
 
@@ -14,6 +15,11 @@ LOCAL_PROVIDER_NAME = "ocria-nano"
 class Settings:
     db_path: Path = Path("data/rana.db")
     image_dir: Path = Path("data/receipt_images")
+    storage_backend: Literal["local", "s3"] = "local"
+    s3_bucket: str | None = None
+    s3_prefix: str = "receipt_images/"
+    s3_endpoint_url: str | None = None
+    s3_region: str | None = None
     provider: str = LOCAL_PROVIDER_NAME
     enrichment_enabled: bool = False
     provider_timeout_s: float = 30.0
@@ -46,12 +52,27 @@ def _env_str(env: Mapping[str, str], name: str, default: str) -> str:
     return stripped if stripped else default
 
 
+def _env_opt_str(env: Mapping[str, str], name: str, default: str | None) -> str | None:
+    raw = env.get(name)
+    if raw is None:
+        return default
+    stripped = raw.strip()
+    return stripped if stripped else None
+
+
 def parse_settings(env: Mapping[str, str]) -> Settings:
     raw_pai = env.get("RANA_PYDANTIC_AI_MODEL")
     pydantic_ai_model = (raw_pai.strip() or None) if raw_pai is not None else _DEFAULTS.pydantic_ai_model
+    raw_backend = _env_str(env, "RANA_STORAGE_BACKEND", _DEFAULTS.storage_backend).lower()
+    storage_backend: Literal["local", "s3"] = "s3" if raw_backend == "s3" else "local"
     return Settings(
         db_path=Path(_env_str(env, "RANA_DB_PATH", str(_DEFAULTS.db_path))),
         image_dir=Path(_env_str(env, "RANA_IMAGE_DIR", str(_DEFAULTS.image_dir))),
+        storage_backend=storage_backend,
+        s3_bucket=_env_opt_str(env, "RANA_S3_BUCKET", _DEFAULTS.s3_bucket),
+        s3_prefix=_env_str(env, "RANA_S3_PREFIX", _DEFAULTS.s3_prefix),
+        s3_endpoint_url=_env_opt_str(env, "RANA_S3_ENDPOINT_URL", _DEFAULTS.s3_endpoint_url),
+        s3_region=_env_opt_str(env, "RANA_S3_REGION", _DEFAULTS.s3_region),
         provider=_env_str(env, "RANA_PROVIDER", _DEFAULTS.provider),
         enrichment_enabled=_env_bool(env, "RANA_ENRICHMENT_ENABLED", _DEFAULTS.enrichment_enabled),
         provider_timeout_s=float(_env_str(env, "RANA_PROVIDER_TIMEOUT_S", str(_DEFAULTS.provider_timeout_s))),

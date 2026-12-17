@@ -11,6 +11,7 @@ from PIL import Image, ImageOps
 
 from rana.chunking import ImageChunk, dedupe_chunk_items, slice_receipt_image
 from rana.config import Settings
+from rana.filestore import FileStore, make_storage_key
 from rana.parser import _NON_TOTAL_QUALIFIER_RE
 from rana.providers import ProviderRegistry, ProviderRunResult
 from rana.quality import assess_extraction_readability, assess_image_quality
@@ -25,15 +26,18 @@ from rana.schemas import (
     ReceiptStatus,
 )
 from rana.storage import (
-    ImageStore,
     ReceiptRepository,
     compute_sha256,
-    validate_image_bytes,
+    validate_media_bytes,
 )
 
 
 class ReceiptNotFoundError(LookupError):
     """Raised when a receipt ID does not exist."""
+
+
+class UnreadablePreviewError(ValueError):
+    """Raised when a PDF preview cannot be rendered (e.g. corrupt PDF)."""
 
 
 class DuplicateReceiptError(RuntimeError):
@@ -332,22 +336,30 @@ def _resolve_optional_cropped(
     if not cropped_bytes:
         return None, None
     try:
-        cropped_mime, _ = validate_image_bytes(cropped_bytes, cropped_filename, cropped_content_type)
+        cropped_mime, _ = validate_media_bytes(cropped_bytes, cropped_filename, cropped_content_type)
+        if cropped_mime == "application/pdf":
+            return None, None
         return cropped_bytes, cropped_mime
     except Exception:
         return None, None
+
+
+def _is_pdf_parse_error(exc: Exception) -> bool:
+    name = exc.__class__.__name__.lower()
+    mod = exc.__class__.__module__.lower()
+    return "parseerror" in name or "liteparse" in mod or "pdf" in str(exc).lower()
 
 
 class ReceiptPipeline:
     def __init__(
         self,
         settings: Settings,
-        image_store: ImageStore,
+        file_store: FileStore,
         repo: ReceiptRepository,
         registry: ProviderRegistry,
     ) -> None:
         self.settings = settings
-        self.image_store = image_store
+        self.file_store = file_store
         self.repo = repo
         self.registry = registry
 
@@ -359,22 +371,97 @@ class ReceiptPipeline:
         *,
         ocr_image_bytes: bytes | None = None,
         ocr_mime_type: str | None = None,
+        raise_on_transient_crash: bool = False,
     ) -> _ProcessedImage:
+        if mime_type == "application/pdf":
+            return self._process_pdf_source(
+                image_bytes,
+                provider,
+                raise_on_transient_crash=raise_on_transient_crash,
+            )
         if ocr_image_bytes is not None:
             cropped_result = self._process_single_source(
                 ocr_image_bytes,
                 ocr_mime_type or mime_type,
                 provider,
+                raise_on_transient_crash=raise_on_transient_crash,
             )
             if cropped_result.status != "unreadable":
                 return cropped_result
-        return self._process_single_source(image_bytes, mime_type, provider)
+        return self._process_single_source(
+            image_bytes,
+            mime_type,
+            provider,
+            raise_on_transient_crash=raise_on_transient_crash,
+        )
+
+    def _process_pdf_source(
+        self,
+        pdf_bytes: bytes,
+        provider: str | None,
+        *,
+        raise_on_transient_crash: bool = False,
+    ) -> _ProcessedImage:
+        effective_provider = provider or self.settings.provider
+        try:
+            run_res = self.registry.extract_with_fallback(
+                pdf_bytes,
+                "application/pdf",
+                requested_provider=provider,
+                timeout_s=self.settings.provider_timeout_s,
+            )
+        except Exception as exc:
+            if _is_pdf_parse_error(exc) or not raise_on_transient_crash:
+                return _ProcessedImage(
+                    status="unreadable",
+                    unreadable_reason=f"Corrupt or unreadable PDF: {exc}",
+                    provider=effective_provider,
+                    fallback_from=None,
+                    enrichment_error=None,
+                    extraction=ReceiptExtraction(readable=False),
+                    chunks=(),
+                )
+            raise
+
+        sanitized = sanitize_extraction(run_res.extraction)
+        readable, unreadable_reason = assess_extraction_readability(sanitized, sanitized.raw_text)
+        if not readable:
+            return _ProcessedImage(
+                status="unreadable",
+                unreadable_reason=unreadable_reason,
+                provider=run_res.provider_used,
+                fallback_from=run_res.fallback_from,
+                enrichment_error=run_res.enrichment_error,
+                extraction=sanitized.model_copy(update={"readable": False}),
+                chunks=(),
+            )
+
+        chunk = ChunkRecord(
+            chunk_index=0,
+            y_start=0,
+            y_end=0,
+            status="ok",
+            raw_text=sanitized.raw_text,
+            item_count=len(sanitized.line_items),
+            extracted_total=sanitized.total,
+        )
+        return _ProcessedImage(
+            status="ok",
+            unreadable_reason=None,
+            provider=run_res.provider_used,
+            fallback_from=run_res.fallback_from,
+            enrichment_error=run_res.enrichment_error,
+            extraction=sanitized,
+            chunks=(chunk,),
+        )
 
     def _process_single_source(
         self,
         src_bytes: bytes,
         src_mime: str,
         provider: str | None,
+        *,
+        raise_on_transient_crash: bool = False,
     ) -> _ProcessedImage:
         effective_provider = provider or self.settings.provider
         work_bytes, work_mime = _prepare_working_image(src_bytes, src_mime)
@@ -410,6 +497,7 @@ class ReceiptPipeline:
         fallback_from: str | None = None
         enrichment_error: str | None = None
 
+        last_exc: Exception | None = None
         for chunk in chunks:
             try:
                 run_res: ProviderRunResult = self.registry.extract_with_fallback(
@@ -444,6 +532,7 @@ class ReceiptPipeline:
                     )
                 )
             except Exception as exc:
+                last_exc = exc
                 chunk_records.append(
                     ChunkRecord(
                         chunk_index=chunk.index,
@@ -453,6 +542,9 @@ class ReceiptPipeline:
                         error=str(exc)[:240] or exc.__class__.__name__,
                     )
                 )
+
+        if not surviving and raise_on_transient_crash and last_exc is not None:
+            raise last_exc
 
         status, unreadable_reason, merged = merge_chunk_extractions(chunk_records, surviving)
 
@@ -476,13 +568,13 @@ class ReceiptPipeline:
         cropped_bytes: bytes | None = None,
         cropped_filename: str | None = None,
         cropped_content_type: str | None = None,
+        raise_on_transient_crash: bool = False,
     ) -> tuple[ReceiptOut, bool]:
-        mime_type, ext = validate_image_bytes(image_bytes, filename, content_type)
+        mime_type, ext = validate_media_bytes(image_bytes, filename, content_type)
         sha256 = compute_sha256(image_bytes)
         if existing := self.repo.find_by_sha256(sha256):
             return existing, False
 
-        image_path = self.image_store.save(sha256, ext, image_bytes)
         ocr_bytes, ocr_mime = _resolve_optional_cropped(
             cropped_bytes, cropped_filename, cropped_content_type
         )
@@ -492,7 +584,10 @@ class ReceiptPipeline:
             provider,
             ocr_image_bytes=ocr_bytes,
             ocr_mime_type=ocr_mime,
+            raise_on_transient_crash=raise_on_transient_crash,
         )
+        storage_key = make_storage_key(sha256, ext)
+        image_path = self.file_store.save(storage_key, image_bytes)
         try:
             created = self.repo.create_receipt(
                 status=processed.status,
@@ -529,12 +624,12 @@ class ReceiptPipeline:
         if prev is None:
             raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
 
-        mime_type, ext = validate_image_bytes(image_bytes, filename, content_type)
+        mime_type, ext = validate_media_bytes(image_bytes, filename, content_type)
         sha256 = compute_sha256(image_bytes)
         if (existing := self.repo.find_by_sha256(sha256)) and existing.id != receipt_id:
             raise DuplicateReceiptError(existing)
 
-        image_path = self.image_store.save(sha256, ext, image_bytes)
+        image_path = self.file_store.save(make_storage_key(sha256, ext), image_bytes)
         ocr_bytes, ocr_mime = _resolve_optional_cropped(
             cropped_bytes, cropped_filename, cropped_content_type
         )
@@ -568,21 +663,33 @@ class ReceiptPipeline:
             raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
 
         if prev.image_path != image_path and self.repo.find_by_sha256(prev.image_sha256) is None:
-            old_file = self.image_store.resolve(prev.image_path)
-            if old_file.is_file():
-                old_file.unlink(missing_ok=True)
+            self.file_store.delete(prev.image_path)
         return updated
 
-    def enrich(self, receipt_id: int, *, provider: str | None = None) -> ReceiptOut:
-        existing = self.repo.get(receipt_id)
-        if existing is None:
+    def read_media(self, receipt_id: int) -> tuple[ReceiptOut, bytes]:
+        receipt = self.repo.get(receipt_id)
+        if receipt is None:
             raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
+        try:
+            data = self.file_store.read_bytes(receipt.image_path)
+        except FileNotFoundError as exc:
+            raise ReceiptNotFoundError(f"Media file missing for receipt {receipt_id}") from exc
+        return receipt, data
 
-        img_file = self.image_store.resolve(existing.image_path)
-        if not img_file.is_file():
-            raise ReceiptNotFoundError(f"Image file missing for receipt {receipt_id}")
+    def get_preview(self, receipt_id: int) -> tuple[bytes, str]:
+        receipt, media_bytes = self.read_media(receipt_id)
+        if receipt.mime_type != "application/pdf":
+            return media_bytes, receipt.mime_type
+        local_provider = self.registry.providers.get("ocria-nano")
+        if local_provider is None or not hasattr(local_provider, "render_pdf_preview"):
+            raise UnreadablePreviewError("PDF preview renderer is unavailable")
+        try:
+            return local_provider.render_pdf_preview(media_bytes), "image/png"
+        except Exception as exc:
+            raise UnreadablePreviewError(f"Could not render PDF preview: {exc}") from exc
 
-        image_bytes = img_file.read_bytes()
+    def enrich(self, receipt_id: int, *, provider: str | None = None) -> ReceiptOut:
+        existing, image_bytes = self.read_media(receipt_id)
         processed = self._process_image(image_bytes, existing.mime_type, provider)
         target = resolve_enrichment_result(existing, processed)
         updated = self.repo.update_receipt_enrichment(
@@ -604,23 +711,23 @@ class ReceiptPipeline:
         return updated
 
     def get_highlights(self, receipt_id: int) -> ReceiptHighlightsOut:
-        receipt = self.repo.get(receipt_id)
-        if receipt is None:
-            raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
-
-        img_file = self.image_store.resolve(receipt.image_path)
-        if not img_file.is_file():
-            raise ReceiptNotFoundError(f"Image file missing for receipt {receipt_id}")
-
-        image_bytes = img_file.read_bytes()
-        work_bytes, _ = _prepare_working_image(image_bytes, receipt.mime_type)
+        receipt, image_bytes = self.read_media(receipt_id)
         local_provider = self.registry.providers.get("ocria-nano")
-        if local_provider is not None and hasattr(local_provider, "extract_highlights"):
-            img_w, img_h, raw_boxes = local_provider.extract_highlights(work_bytes)
+        if receipt.mime_type == "application/pdf":
+            if local_provider is not None and hasattr(local_provider, "extract_highlights"):
+                img_w, img_h, raw_boxes = local_provider.extract_highlights(
+                    image_bytes, mime_type="application/pdf"
+                )
+            else:
+                img_w, img_h, raw_boxes = 0, 0, []
         else:
-            with Image.open(io.BytesIO(work_bytes)) as img:
-                img_w, img_h = img.size
-            raw_boxes = []
+            work_bytes, _ = _prepare_working_image(image_bytes, receipt.mime_type)
+            if local_provider is not None and hasattr(local_provider, "extract_highlights"):
+                img_w, img_h, raw_boxes = local_provider.extract_highlights(work_bytes)
+            else:
+                with Image.open(io.BytesIO(work_bytes)) as img:
+                    img_w, img_h = img.size
+                raw_boxes = []
 
         return ReceiptHighlightsOut(
             receipt_id=receipt.id,

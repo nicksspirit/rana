@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import io
-import os
 import sqlite3
-import tempfile
 import threading
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
@@ -14,32 +12,56 @@ from typing import Any
 
 from PIL import Image, UnidentifiedImageError
 
-from rana.schemas import ChunkRecord, LineItem, ReceiptExtraction, ReceiptOut, ReceiptStatus
+from rana.schemas import (
+    BatchCountsOut,
+    BatchItemOut,
+    BatchItemStatus,
+    BatchOut,
+    BatchStatus,
+    ChunkRecord,
+    LineItem,
+    ReceiptExtraction,
+    ReceiptOut,
+    ReceiptStatus,
+)
 
 
 class UnsupportedMediaError(Exception):
-    """Raised when uploaded bytes are not a valid JPEG or PNG image."""
+    """Raised when uploaded bytes are not a valid JPEG, PNG, or PDF file."""
 
 
-_ALLOWED_FORMATS = {
+_ALLOWED_IMAGE_FORMATS = {
     "JPEG": ("image/jpeg", "jpg"),
     "PNG": ("image/png", "png"),
 }
 
+_ALLOWED_PDF_CONTENT_TYPES = frozenset(
+    {"application/pdf", "application/x-pdf", "application/octet-stream"}
+)
 
-def validate_image_bytes(
+
+def validate_media_bytes(
     data: bytes,
     filename: str | None = None,
     content_type: str | None = None,
 ) -> tuple[str, str]:
-    """Validate magic bytes and Pillow decode strictly for JPEG and PNG."""
+    """Validate magic bytes and structure strictly for JPEG, PNG, and PDF."""
     if not data:
-        raise UnsupportedMediaError("Empty file; only JPEG and PNG images are supported.")
+        raise UnsupportedMediaError("Empty file; only JPEG, PNG, and PDF files are supported.")
+
+    if data[:5] == b"%PDF-":
+        if content_type and content_type.lower() not in _ALLOWED_PDF_CONTENT_TYPES:
+            raise UnsupportedMediaError(
+                f"Content-Type {content_type!r} does not match application/pdf."
+            )
+        return "application/pdf", "pdf"
 
     is_jpeg_magic = data[:3] == b"\xff\xd8\xff"
     is_png_magic = data[:8] == b"\x89PNG\r\n\x1a\n"
     if not (is_jpeg_magic or is_png_magic):
-        raise UnsupportedMediaError("Unsupported file signature; only JPEG and PNG images are allowed.")
+        raise UnsupportedMediaError(
+            "Unsupported file signature; only JPEG, PNG, and PDF files are allowed."
+        )
 
     try:
         with Image.open(io.BytesIO(data)) as img:
@@ -48,10 +70,12 @@ def validate_image_bytes(
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise UnsupportedMediaError(f"Corrupt or unreadable image: {exc}") from exc
 
-    if fmt not in _ALLOWED_FORMATS:
-        raise UnsupportedMediaError(f"Unsupported image format {fmt!r}; only JPEG and PNG are allowed.")
+    if fmt not in _ALLOWED_IMAGE_FORMATS:
+        raise UnsupportedMediaError(
+            f"Unsupported image format {fmt!r}; only JPEG, PNG, and PDF are allowed."
+        )
 
-    expected_mime, ext = _ALLOWED_FORMATS[fmt]
+    expected_mime, ext = _ALLOWED_IMAGE_FORMATS[fmt]
     if content_type and content_type.lower() not in {expected_mime, "image/jpg"}:
         if content_type.lower() not in {"application/octet-stream"}:
             raise UnsupportedMediaError(f"Content-Type {content_type!r} does not match {expected_mime}.")
@@ -59,37 +83,11 @@ def validate_image_bytes(
     return expected_mime, ext
 
 
+validate_image_bytes = validate_media_bytes
+
+
 def compute_sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-class ImageStore:
-    """Atomic filesystem store for original receipt images."""
-
-    def __init__(self, image_dir: Path) -> None:
-        self.image_dir = image_dir
-
-    def save(self, sha256: str, ext: str, data: bytes) -> str:
-        key = f"{sha256}.{ext}"
-        dest = self.image_dir / key
-        if dest.exists():
-            return key
-        self.image_dir.mkdir(parents=True, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(prefix=f".{sha256[:8]}_", dir=self.image_dir)
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, dest)
-        except Exception:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-            raise
-        return key
-
-    def resolve(self, image_path: str) -> Path:
-        return self.image_dir / Path(image_path).name
 
 
 def _utc_now() -> str:
@@ -151,7 +149,138 @@ CREATE TABLE IF NOT EXISTS receipt_chunks (
 
 CREATE INDEX IF NOT EXISTS idx_line_items_receipt_id ON line_items(receipt_id, position);
 CREATE INDEX IF NOT EXISTS idx_receipt_chunks_receipt_id ON receipt_chunks(receipt_id, chunk_index);
+
+CREATE TABLE IF NOT EXISTS batch_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    folder_path TEXT NOT NULL,
+    provider TEXT,
+    status TEXT NOT NULL,
+    total_files INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS batch_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id INTEGER NOT NULL REFERENCES batch_jobs(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    file_path TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    receipt_id INTEGER REFERENCES receipts(id) ON DELETE SET NULL,
+    reason TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE(batch_id, file_path)
+);
+
+CREATE TABLE IF NOT EXISTS canonical_variants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    canonical_name TEXT NOT NULL,
+    item_type TEXT NOT NULL CHECK(item_type IN ('grocery', 'restaurant', 'other')),
+    parent_category TEXT,
+    subcategory TEXT,
+    restaurant_scope_key TEXT,
+    size_value REAL,
+    size_unit TEXT,
+    embedding_model TEXT,
+    embedding_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_variants_identity
+    ON canonical_variants(canonical_name, COALESCE(restaurant_scope_key, ''));
+
+CREATE TABLE IF NOT EXISTS store_aliases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    store_key TEXT NOT NULL,
+    shorthand_norm TEXT NOT NULL,
+    shorthand_raw TEXT NOT NULL,
+    variant_id INTEGER NOT NULL REFERENCES canonical_variants(id) ON DELETE CASCADE,
+    source TEXT NOT NULL DEFAULT 'seed',
+    created_at TEXT NOT NULL,
+    UNIQUE(store_key, shorthand_norm)
+);
+
+CREATE TABLE IF NOT EXISTS suggested_aliases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shorthand_norm TEXT NOT NULL,
+    shorthand_sample TEXT NOT NULL,
+    suggested_name TEXT NOT NULL,
+    item_type TEXT NOT NULL DEFAULT 'grocery',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'promoted', 'declined')),
+    promoted_variant_id INTEGER REFERENCES canonical_variants(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(shorthand_norm, suggested_name)
+);
+
+CREATE TABLE IF NOT EXISTS suggested_alias_receipts (
+    suggestion_id INTEGER NOT NULL REFERENCES suggested_aliases(id) ON DELETE CASCADE,
+    receipt_id INTEGER NOT NULL REFERENCES receipts(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (suggestion_id, receipt_id)
+);
+
+CREATE TABLE IF NOT EXISTS receipt_backlog (
+    receipt_id INTEGER PRIMARY KEY REFERENCES receipts(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL,
+    review_status TEXT NOT NULL CHECK(review_status IN ('pending', 'confirmed', 'amended', 'rejected')),
+    added_at TEXT NOT NULL,
+    reviewed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_batch_items_batch_status ON batch_items(batch_id, status, position);
+CREATE INDEX IF NOT EXISTS idx_backlog_status ON receipt_backlog(review_status, added_at);
 """
+
+_RECEIPTS_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("ocr_confidence", "REAL"),
+    ("low_confidence", "INTEGER NOT NULL DEFAULT 0"),
+    ("low_confidence_reason", "TEXT"),
+    ("normalization_failed", "INTEGER NOT NULL DEFAULT 0"),
+    ("normalization_error", "TEXT"),
+    ("normalized_address", "TEXT"),
+    ("dup_check_status", "TEXT NOT NULL DEFAULT 'clear'"),
+    ("dup_of_receipt_id", "INTEGER REFERENCES receipts(id) ON DELETE SET NULL"),
+    ("dup_skip_reason", "TEXT"),
+    ("totals_mismatch", "INTEGER NOT NULL DEFAULT 0"),
+    ("totals_mismatch_reason", "TEXT"),
+    ("ocr_total", "REAL"),
+    ("total_manually_edited", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+_LINE_ITEMS_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("ocr_name", "TEXT"),
+    ("name_manually_edited", "INTEGER NOT NULL DEFAULT 0"),
+    ("ocr_price", "REAL"),
+    ("price_manually_edited", "INTEGER NOT NULL DEFAULT 0"),
+    ("variant_id", "INTEGER REFERENCES canonical_variants(id) ON DELETE SET NULL"),
+    ("canonical_name", "TEXT"),
+    ("item_type", "TEXT NOT NULL DEFAULT 'other'"),
+    ("normalization_status", "TEXT NOT NULL DEFAULT 'pending'"),
+    ("parent_category", "TEXT"),
+    ("subcategory", "TEXT"),
+    ("restaurant_scope_key", "TEXT"),
+)
+
+_POST_MIGRATION_INDEXES_SQL = """
+CREATE INDEX IF NOT EXISTS idx_receipts_dup_lookup ON receipts(normalized_address, receipt_date, total);
+CREATE INDEX IF NOT EXISTS idx_receipts_date_status ON receipts(receipt_date, status);
+CREATE INDEX IF NOT EXISTS idx_line_items_variant ON line_items(variant_id);
+CREATE INDEX IF NOT EXISTS idx_line_items_parent ON line_items(parent_category, item_type);
+"""
+
+
+def _apply_additive_columns(
+    conn: sqlite3.Connection,
+    table: str,
+    migrations: tuple[tuple[str, str], ...],
+) -> None:
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    for col_name, col_def in migrations:
+        if col_name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
 
 
 def summarize_chunk_counts(chunks: Sequence[ChunkRecord], status: ReceiptStatus) -> tuple[int, int, int]:
@@ -238,7 +367,19 @@ class ReceiptRepository:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             with closing(sqlite3.connect(self.db_path, timeout=30.0)) as conn:
                 conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA foreign_keys=ON;")
                 conn.executescript(_SCHEMA_SQL)
+                with conn:
+                    _apply_additive_columns(conn, "receipts", _RECEIPTS_MIGRATIONS)
+                    _apply_additive_columns(conn, "line_items", _LINE_ITEMS_MIGRATIONS)
+                    conn.executescript(_POST_MIGRATION_INDEXES_SQL)
+                    conn.execute(
+                        "UPDATE receipts SET ocr_total = total WHERE ocr_total IS NULL AND total IS NOT NULL"
+                    )
+                    conn.execute("UPDATE line_items SET ocr_name = name WHERE ocr_name IS NULL")
+                    conn.execute(
+                        "UPDATE line_items SET ocr_price = price WHERE ocr_price IS NULL AND price IS NOT NULL"
+                    )
             self._initialized = True
 
     @contextmanager
@@ -518,3 +659,232 @@ class ReceiptRepository:
             self._insert_children(conn, receipt_id, extraction.line_items, chunks)
             row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
             return self._build_receipt_out(conn, row)
+
+    def create_batch(
+        self,
+        *,
+        folder_path: str,
+        provider: str | None,
+        files: Sequence[tuple[str, str]],
+    ) -> BatchOut:
+        now = _utc_now()
+        initial_status: BatchStatus = "queued" if files else "completed"
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO batch_jobs (folder_path, provider, status, total_files, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (folder_path, provider, initial_status, len(files), now, now),
+            )
+            batch_id = int(cur.lastrowid)
+            conn.executemany(
+                """
+                INSERT INTO batch_items (batch_id, position, file_path, filename, status, attempts, updated_at)
+                VALUES (?, ?, ?, ?, 'pending', 0, ?)
+                """,
+                [(batch_id, idx, fp, fn, now) for idx, (fp, fn) in enumerate(files)],
+            )
+            row = conn.execute("SELECT * FROM batch_jobs WHERE id = ?", (batch_id,)).fetchone()
+            item_rows = conn.execute(
+                "SELECT * FROM batch_items WHERE batch_id = ? ORDER BY position ASC",
+                (batch_id,),
+            ).fetchall()
+            return _row_to_batch_out(row, item_rows)
+
+    def get_batch(self, batch_id: int) -> BatchOut | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM batch_jobs WHERE id = ?", (batch_id,)).fetchone()
+            if row is None:
+                return None
+            item_rows = conn.execute(
+                "SELECT * FROM batch_items WHERE batch_id = ? ORDER BY position ASC",
+                (batch_id,),
+            ).fetchall()
+            return _row_to_batch_out(row, item_rows)
+
+    def list_batches(self, limit: int = 50) -> list[BatchOut]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM batch_jobs ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            if not rows:
+                return []
+            ids = [int(r["id"]) for r in rows]
+            placeholders = ",".join("?" for _ in ids)
+            item_rows = conn.execute(
+                f"SELECT * FROM batch_items WHERE batch_id IN ({placeholders}) ORDER BY batch_id, position ASC",
+                ids,
+            ).fetchall()
+            items_by_batch: dict[int, list[sqlite3.Row]] = {bid: [] for bid in ids}
+            for ir in item_rows:
+                items_by_batch[int(ir["batch_id"])].append(ir)
+            return [_row_to_batch_out(r, items_by_batch[int(r["id"])]) for r in rows]
+
+    def reset_interrupted_batch_items(self) -> list[int]:
+        """Reset any 'processing' items back to 'pending' and return batch IDs with pending work."""
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE batch_items SET status = 'pending', updated_at = ? WHERE status = 'processing'",
+                (now,),
+            )
+            rows = conn.execute(
+                "SELECT DISTINCT batch_id FROM batch_items WHERE status = 'pending' ORDER BY batch_id ASC"
+            ).fetchall()
+            batch_ids = [int(r["batch_id"]) for r in rows]
+            for bid in batch_ids:
+                conn.execute(
+                    "UPDATE batch_jobs SET status = 'queued', updated_at = ? WHERE id = ?",
+                    (now, bid),
+                )
+            return batch_ids
+
+    def mark_batch_resumed(self, batch_id: int) -> BatchOut | None:
+        now = _utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM batch_jobs WHERE id = ?", (batch_id,)).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE batch_items SET status = 'pending', updated_at = ? WHERE batch_id = ? AND status = 'processing'",
+                (now, batch_id),
+            )
+            pending_count = conn.execute(
+                "SELECT COUNT(*) FROM batch_items WHERE batch_id = ? AND status = 'pending'",
+                (batch_id,),
+            ).fetchone()[0]
+            if pending_count > 0:
+                conn.execute(
+                    "UPDATE batch_jobs SET status = 'queued', updated_at = ? WHERE id = ?",
+                    (now, batch_id),
+                )
+            row = conn.execute("SELECT * FROM batch_jobs WHERE id = ?", (batch_id,)).fetchone()
+            item_rows = conn.execute(
+                "SELECT * FROM batch_items WHERE batch_id = ? ORDER BY position ASC",
+                (batch_id,),
+            ).fetchall()
+            return _row_to_batch_out(row, item_rows)
+
+    def claim_next_pending_batch_item(self, batch_id: int) -> BatchItemOut | None:
+        now = _utc_now()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM batch_items WHERE batch_id = ? AND status = 'pending' ORDER BY position ASC LIMIT 1",
+                (batch_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            item_id = int(row["id"])
+            conn.execute(
+                "UPDATE batch_items SET status = 'processing', updated_at = ? WHERE id = ?",
+                (now, item_id),
+            )
+            conn.execute(
+                "UPDATE batch_jobs SET status = 'running', updated_at = ? WHERE id = ?",
+                (now, batch_id),
+            )
+            updated = conn.execute("SELECT * FROM batch_items WHERE id = ?", (item_id,)).fetchone()
+            return _row_to_batch_item(updated)
+
+    def requeue_batch_item(self, item_id: int, *, attempts: int, reason: str | None = None) -> None:
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE batch_items SET status = 'pending', attempts = ?, reason = ?, updated_at = ? WHERE id = ?",
+                (attempts, reason, now, item_id),
+            )
+
+    def update_batch_item(
+        self,
+        item_id: int,
+        *,
+        status: BatchItemStatus,
+        attempts: int,
+        receipt_id: int | None = None,
+        reason: str | None = None,
+    ) -> None:
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE batch_items
+                SET status = ?, attempts = ?, receipt_id = ?, reason = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status, attempts, receipt_id, reason, now, item_id),
+            )
+
+    def finalize_batch_status(self, batch_id: int) -> BatchStatus:
+        now = _utc_now()
+        with self._connect() as conn:
+            item_rows = conn.execute(
+                "SELECT status FROM batch_items WHERE batch_id = ?",
+                (batch_id,),
+            ).fetchall()
+            counts = _summarize_batch_counts(item_rows)
+            if counts.pending > 0:
+                status: BatchStatus = "running"
+            elif counts.failed > 0 and counts.succeeded == 0 and counts.duplicates == 0:
+                status = "failed"
+            elif counts.failed > 0 or counts.unreadable > 0:
+                status = "completed_with_errors"
+            else:
+                status = "completed"
+            conn.execute(
+                "UPDATE batch_jobs SET status = ?, updated_at = ? WHERE id = ?",
+                (status, now, batch_id),
+            )
+            return status
+
+
+def _row_to_batch_item(row: Mapping[str, Any]) -> BatchItemOut:
+    return BatchItemOut(
+        id=int(row["id"]),
+        batch_id=int(row["batch_id"]),
+        position=int(row["position"]),
+        file_path=row["file_path"],
+        filename=row["filename"],
+        status=row["status"],
+        attempts=int(row["attempts"]),
+        receipt_id=int(row["receipt_id"]) if row["receipt_id"] is not None else None,
+        reason=row["reason"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _summarize_batch_counts(item_rows: Sequence[Mapping[str, Any]]) -> BatchCountsOut:
+    succeeded = sum(1 for r in item_rows if r["status"] == "completed")
+    duplicates = sum(1 for r in item_rows if r["status"] == "duplicate")
+    skipped = sum(1 for r in item_rows if r["status"] == "skipped")
+    unreadable = sum(1 for r in item_rows if r["status"] == "unreadable")
+    failed = sum(1 for r in item_rows if r["status"] == "failed")
+    pending = sum(1 for r in item_rows if r["status"] in {"pending", "processing"})
+    total = len(item_rows)
+    processed = succeeded + duplicates + skipped + unreadable + failed
+    return BatchCountsOut(
+        total=total,
+        processed=processed,
+        succeeded=succeeded,
+        duplicates=duplicates,
+        skipped=skipped,
+        unreadable=unreadable,
+        failed=failed,
+        pending=pending,
+    )
+
+
+def _row_to_batch_out(row: Mapping[str, Any], item_rows: Sequence[Mapping[str, Any]]) -> BatchOut:
+    items = [_row_to_batch_item(r) for r in item_rows]
+    counts = _summarize_batch_counts(item_rows)
+    return BatchOut(
+        id=int(row["id"]),
+        folder_path=row["folder_path"],
+        provider=row["provider"],
+        status=row["status"],
+        counts=counts,
+        items=items,
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )

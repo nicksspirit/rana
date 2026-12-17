@@ -56,7 +56,7 @@
       <div class="capture-dock-top">
         <div>
           <h2 id="capture-heading" class="section-title">Capture receipt</h2>
-          <p class="section-sub">Snap a photo or drop a JPG or PNG. Captures save offline and sync when connected.</p>
+          <p class="section-sub">Snap a photo or drop a JPG, PNG, or PDF. Captures save offline and sync when connected.</p>
         </div>
 
         <label class="toggle-control" for="autocrop-toggle">
@@ -112,8 +112,34 @@
       </div>
 
       <input id="camera-input" type="file" accept="image/*" capture="environment" hidden>
-      <input id="file-input" type="file" accept="image/jpeg,image/png" hidden>
+      <input id="file-input" type="file" accept="image/jpeg,image/png,application/pdf,.pdf" hidden>
     </section>
+
+    <details class="sheet batch-drawer" id="batch-drawer">
+      <summary class="batch-drawer-summary">
+        <div class="batch-drawer-title">
+          <h2 class="section-title">Batch import</h2>
+          <span id="batch-summary-meta" class="mono-meta">Folder queue</span>
+        </div>
+        <span class="batch-drawer-chevron" aria-hidden="true">▾</span>
+      </summary>
+      <div class="batch-drawer-body">
+        <form id="batch-form" class="batch-form">
+          <label class="sr-only" for="batch-folder-input">Local folder path</label>
+          <input
+            id="batch-folder-input"
+            class="text-control"
+            type="text"
+            placeholder="/path/to/receipts-folder"
+            autocomplete="off"
+          >
+          <button id="batch-start-btn" class="btn btn-primary btn-sm" type="submit">Start batch</button>
+          <button id="batch-refresh-btn" class="btn btn-secondary btn-sm" type="button">Refresh</button>
+        </form>
+        <div id="batch-list" class="batch-list"></div>
+        <p id="batch-empty" class="empty-inline">No batch jobs yet</p>
+      </div>
+    </details>
 
     <section class="sheet ledger-section" id="receipts-section" aria-labelledby="receipts-heading">
       <div class="section-header">
@@ -154,7 +180,7 @@
   </div>
 
   <input id="retake-camera-input" type="file" accept="image/*" capture="environment" hidden>
-  <input id="retake-file-input" type="file" accept="image/jpeg,image/png" hidden>
+  <input id="retake-file-input" type="file" accept="image/jpeg,image/png,application/pdf,.pdf" hidden>
 
   <script type="module" src="/static/app.js"></script>
 </body>

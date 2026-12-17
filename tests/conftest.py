@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import atexit
 import io
 import os
-import shutil
-import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -14,11 +12,6 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw, ImageFilter
 
-# Ensure importing rana.app never creates data/rana.db or data/receipt_images/.
-_BOOT_DIR = Path(tempfile.mkdtemp(prefix="rana-pytest-boot-"))
-atexit.register(shutil.rmtree, _BOOT_DIR, True)
-os.environ.setdefault("RANA_DB_PATH", str(_BOOT_DIR / "boot.db"))
-os.environ.setdefault("RANA_IMAGE_DIR", str(_BOOT_DIR / "images"))
 os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 
 from rana.app import create_app  # noqa: E402
@@ -156,6 +149,8 @@ def real_ocria_provider() -> OcriaNanoProvider:
 
 @pytest.fixture
 def app_factory(tmp_path: Path):
+    stack = ExitStack()
+
     def _build(
         *,
         providers: dict[str, ReceiptProvider] | None = None,
@@ -185,6 +180,10 @@ def app_factory(tmp_path: Path):
             default_timeout_s=provider_timeout_s,
         )
         app = create_app(settings=settings, registry=registry)
-        return TestClient(app), settings, registry
+        client = stack.enter_context(TestClient(app))
+        return client, settings, registry
 
-    return _build
+    try:
+        yield _build
+    finally:
+        stack.close()

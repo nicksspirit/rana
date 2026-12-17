@@ -18,3 +18,4 @@ data/receipt_images/
 data/*.db
 data/*.db-*
 .pytest_cache/
+.local/

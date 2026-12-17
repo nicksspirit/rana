@@ -1,4 +1,4 @@
-const CACHE_NAME = "rana-shell-v5";
+const CACHE_NAME = "rana-shell-v6";
 const APP_SHELL = [
   "/",
   "/manifest.webmanifest",

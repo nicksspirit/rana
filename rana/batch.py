@@ -1,0 +1,208 @@
+from __future__ import annotations
+
+import os
+import threading
+from pathlib import Path
+from typing import Literal
+
+from rana.pipeline import ReceiptPipeline
+from rana.schemas import BatchItemOut, BatchItemStatus, BatchOut, ReceiptOut
+from rana.storage import ReceiptRepository, UnsupportedMediaError
+
+_IGNORED_FILENAMES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
+_NON_RECEIPT_REASON = "Could not identify merchant, line items, or total."
+
+
+class BatchFolderError(ValueError):
+    """Raised when a batch folder path does not exist or is not a directory."""
+
+
+def is_ignored_batch_entry(name: str) -> bool:
+    return (
+        not name
+        or name == "__MACOSX"
+        or name.startswith(".")
+        or name.startswith("._")
+        or name in _IGNORED_FILENAMES
+    )
+
+
+def discover_batch_files(folder_path: Path) -> tuple[tuple[str, str], ...]:
+    """Deterministically discover files in a folder, ignoring OS metadata and __MACOSX."""
+    if not folder_path.exists() or not folder_path.is_dir():
+        raise BatchFolderError(f"Batch folder does not exist or is not a directory: {folder_path}")
+
+    discovered: list[tuple[str, str]] = []
+    for root, dirnames, filenames in os.walk(folder_path):
+        dirnames[:] = sorted(d for d in dirnames if not is_ignored_batch_entry(d))
+        for fname in sorted(filenames):
+            if is_ignored_batch_entry(fname):
+                continue
+            full_path = Path(root) / fname
+            discovered.append((str(full_path), fname))
+    discovered.sort(key=lambda pair: pair[0])
+    return tuple(discovered)
+
+
+def classify_batch_outcome(receipt: ReceiptOut, created: bool) -> tuple[BatchItemStatus, str | None]:
+    """Classify a pipeline result into a deterministic batch item status."""
+    if not created:
+        return "duplicate", f"Duplicate of receipt #{receipt.id}"
+    if receipt.status == "unreadable":
+        reason = receipt.unreadable_reason or "Unreadable receipt media"
+        if _NON_RECEIPT_REASON in reason:
+            return "skipped", reason
+        return "unreadable", reason
+    return "completed", None
+
+
+def plan_crash_outcome(attempt: int) -> Literal["retry", "fail"]:
+    """Allow exactly one automatic retry for transient processing crashes."""
+    return "retry" if attempt < 2 else "fail"
+
+
+class BatchRunner:
+    """Background worker managing resumable local-folder batch ingestion."""
+
+    def __init__(
+        self,
+        repo: ReceiptRepository,
+        pipeline: ReceiptPipeline,
+        *,
+        max_upload_bytes: int = 25 * 1024 * 1024,
+    ) -> None:
+        self.repo = repo
+        self.pipeline = pipeline
+        self.max_upload_bytes = max_upload_bytes
+        self._cond = threading.Condition()
+        self._pending_batches: list[int] = []
+        self._stop_event = threading.Event()
+        self._worker: threading.Thread | None = None
+
+    def _ensure_worker_locked(self) -> None:
+        if self._worker is None or not self._worker.is_alive():
+            self._stop_event.clear()
+            self._worker = threading.Thread(target=self._run_loop, name="rana-batch-worker", daemon=True)
+            self._worker.start()
+
+    def enqueue(self, batch_id: int) -> None:
+        with self._cond:
+            if batch_id not in self._pending_batches:
+                self._pending_batches.append(batch_id)
+            self._ensure_worker_locked()
+            self._cond.notify_all()
+
+    def start_batch(self, folder_path: str, *, provider: str | None = None) -> BatchOut:
+        target = Path(folder_path).expanduser()
+        files = discover_batch_files(target)
+        batch = self.repo.create_batch(folder_path=str(target), provider=provider, files=files)
+        if batch.counts.pending > 0:
+            self.enqueue(batch.id)
+        return batch
+
+    def resume_incomplete(self) -> list[int]:
+        batch_ids = self.repo.reset_interrupted_batch_items()
+        for bid in batch_ids:
+            self.enqueue(bid)
+        return batch_ids
+
+    def resume_batch(self, batch_id: int) -> BatchOut | None:
+        batch = self.repo.mark_batch_resumed(batch_id)
+        if batch is None:
+            return None
+        if batch.counts.pending > 0:
+            self.enqueue(batch_id)
+        return batch
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        with self._cond:
+            self._stop_event.set()
+            self._cond.notify_all()
+            worker = self._worker
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=timeout)
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            with self._cond:
+                while not self._pending_batches and not self._stop_event.is_set():
+                    self._cond.wait(timeout=0.5)
+                if self._stop_event.is_set():
+                    return
+                batch_id = self._pending_batches.pop(0)
+            self._process_batch(batch_id)
+
+    def _process_batch(self, batch_id: int) -> None:
+        batch = self.repo.get_batch(batch_id)
+        if batch is None:
+            return
+        while not self._stop_event.is_set():
+            item = self.repo.claim_next_pending_batch_item(batch_id)
+            if item is None:
+                break
+            self._process_one_item(item, provider=batch.provider)
+        if not self._stop_event.is_set():
+            self.repo.finalize_batch_status(batch_id)
+
+    def _process_one_item(self, item: BatchItemOut, *, provider: str | None) -> None:
+        attempt = item.attempts + 1
+        try:
+            data = Path(item.file_path).read_bytes()
+        except OSError as exc:
+            self.repo.update_batch_item(
+                item.id,
+                status="failed",
+                attempts=attempt,
+                reason=f"Could not read file: {exc}",
+            )
+            return
+
+        if len(data) > self.max_upload_bytes:
+            self.repo.update_batch_item(
+                item.id,
+                status="skipped",
+                attempts=attempt,
+                reason="File too large (max 25 MB)",
+            )
+            return
+
+        try:
+            receipt, created = self.pipeline.ingest(
+                data,
+                filename=item.filename,
+                provider=provider,
+                raise_on_transient_crash=True,
+            )
+        except UnsupportedMediaError as exc:
+            self.repo.update_batch_item(
+                item.id,
+                status="skipped",
+                attempts=attempt,
+                reason=str(exc),
+            )
+            return
+        except Exception as exc:
+            match plan_crash_outcome(attempt):
+                case "retry":
+                    self.repo.requeue_batch_item(
+                        item.id,
+                        attempts=attempt,
+                        reason=f"Transient error (retrying): {exc}",
+                    )
+                case "fail":
+                    self.repo.update_batch_item(
+                        item.id,
+                        status="failed",
+                        attempts=attempt,
+                        reason=str(exc) or exc.__class__.__name__,
+                    )
+            return
+
+        status, reason = classify_batch_outcome(receipt, created)
+        self.repo.update_batch_item(
+            item.id,
+            status=status,
+            attempts=attempt,
+            receipt_id=receipt.id,
+            reason=reason,
+        )

@@ -1074,3 +1074,120 @@ body {
     transition-duration: 0.01ms !important;
   }
 }
+
+.photo-panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.batch-drawer {
+  padding: 14px 18px;
+}
+
+.batch-drawer-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  list-style: none;
+}
+
+.batch-drawer-summary::-webkit-details-marker {
+  display: none;
+}
+
+.batch-drawer-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.batch-drawer-chevron {
+  color: var(--ink-muted);
+  transition: transform var(--dur-fast) var(--ease);
+}
+
+.batch-drawer[open] .batch-drawer-chevron {
+  transform: rotate(180deg);
+}
+
+.batch-drawer-body {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.batch-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.text-control {
+  flex: 1 1 240px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-control);
+  background: var(--sheet);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+.batch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.batch-card {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-control);
+  padding: 10px 12px;
+  background: var(--canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.batch-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.batch-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.batch-folder {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-secondary);
+  margin-left: 6px;
+}
+
+.batch-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.batch-items-list {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
