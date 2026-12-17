@@ -454,6 +454,31 @@ def test_extract_merchant_ignores_store_number_line_above_address() -> None:
     assert _extract_merchant(lines) == "BOBA"
 
 
+def test_parse_receipt_text_ace_hardware_address_anchored_and_inline_subtotal_tax() -> None:
+    text = "\n".join(
+        [
+            "OE Progress",
+            "Hardware Ridge",
+            "THANK YOU FOR SHOPPING AT",
+            "ACE PROGRESS RIDGE 18685",
+            "14805 SW BARROWS ROAD, #101",
+            "BEAVERTON, OR 97007",
+            'MOUNTNG TAPE 1X60" 12.99',
+            "SUB-TOTAL: 12.99 TAX: .00",
+            "TOTAL: $ 12.99",
+            "BC AMT: 12.99",
+        ]
+    )
+    ext = parse_receipt_text(text)
+
+    assert ext.merchant == "ACE PROGRESS RIDGE 18685"
+    assert ext.address == "14805 SW BARROWS ROAD, #101, BEAVERTON, OR 97007"
+    assert ext.subtotal == 12.99
+    assert ext.tax == 0.0
+    assert ext.total == 12.99
+    assert [i.name for i in ext.line_items] == ['MOUNTNG TAPE 1X60"']
+
+
 @pytest.mark.parametrize(
     ("width", "height", "expected"),
     [

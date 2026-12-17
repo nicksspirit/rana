@@ -62,6 +62,10 @@ _TWO_PRICES_RE = re.compile(
     rf"\s+({_AMOUNT_TOKEN})\s+({_AMOUNT_TOKEN}){_TAX_FLAG_TAIL}",
     re.IGNORECASE,
 )
+_INLINE_SUBTOTAL_TAX_RE = re.compile(
+    rf"\bsub[\s\-]*total\b[:\s]*({_AMOUNT_TOKEN}).*?\btax\b[:\s]*({_AMOUNT_TOKEN})",
+    re.IGNORECASE,
+)
 
 _NON_TOTAL_QUALIFIER_WORDS = (
     "subtotal",
@@ -151,6 +155,7 @@ _EXACT_SKIP_TOKENS = frozenset(
         "tendered",
         "payment",
         "amount",
+        "amt",
         "card",
         "debit",
         "credit",
@@ -431,7 +436,7 @@ def _is_merchant_candidate(cleaned: str) -> bool:
     if not cleaned or len(cleaned) < 3:
         return False
     if re.match(
-        r"^(?:store|reg|tel|main|rx|ph|phone|fax|date|time|owner|operator|server|check|order|www|http)\b",
+        r"^(?:store|reg|tel|main|rx|ph|phone|fax|date|time|owner|operator|server|check|order|www|http|thank(?:s|\s+you)|welcome)\b",
         cleaned,
         re.IGNORECASE,
     ):
@@ -485,16 +490,7 @@ def _extract_merchant(lines: list[str], dist_fn: DistanceFn = osa_distance) -> s
                     ):
                         return spec.canonical
 
-    # Pass 4: Local store fallback (prefer multi-word line above address over single-word logo fragment)
-    first: str | None = None
-    for line in lines[:6]:
-        cleaned = line.strip(" *#-=_.")
-        if _is_merchant_candidate(cleaned):
-            first = cleaned
-            break
-    if first is None:
-        return None
-
+    # Pass 4: Address-anchored local store fallback (closest valid line above street address)
     addr_idx: int | None = None
     for idx, ln in enumerate(lines[:10]):
         if (re.search(r"\b\d{1,6}\s+.+", ln) and _STREET_SUFFIX_RE.search(ln)) or (
@@ -503,11 +499,17 @@ def _extract_merchant(lines: list[str], dist_fn: DistanceFn = osa_distance) -> s
             addr_idx = idx
             break
 
-    if len(first.split()) == 1 and addr_idx is not None and 1 <= addr_idx <= 8:
-        above = lines[addr_idx - 1].strip(" *#-=_.")
-        if _is_merchant_candidate(above) and len(above.split()) >= 2:
-            return above
-    return first
+    if addr_idx is not None and 1 <= addr_idx <= 9:
+        for idx in range(addr_idx - 1, -1, -1):
+            cleaned = lines[idx].strip(" *#-=_.")
+            if _is_merchant_candidate(cleaned):
+                return cleaned
+
+    for line in lines[:6]:
+        cleaned = line.strip(" *#-=_.")
+        if _is_merchant_candidate(cleaned):
+            return cleaned
+    return None
 
 
 def _is_city_state_line(line: str) -> bool:
@@ -611,6 +613,14 @@ def parse_receipt_text(text: str, *, chunk_index: int = 0) -> ReceiptExtraction:
     tender_total: float | None = None
 
     for raw_line in lines:
+        inline_m = _INLINE_SUBTOTAL_TAX_RE.search(raw_line)
+        if inline_m:
+            if subtotal is None:
+                subtotal = _parse_amount(inline_m.group(1))
+            if tax is None:
+                tax = _parse_amount(inline_m.group(2))
+            continue
+
         two_m = _TWO_PRICES_RE.search(raw_line)
         if two_m:
             value = _parse_amount(two_m.group(2))
