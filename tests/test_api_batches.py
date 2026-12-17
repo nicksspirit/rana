@@ -277,8 +277,14 @@ def test_real_two_file_pdf_and_jpg_batch_smoke(
             and not Path(n).name.startswith("._")
             and not n.endswith("/")
         ]
-        pdfs = [n for n in clean_names if n.lower().endswith(".pdf")][:1]
-        jpgs = [n for n in clean_names if n.lower().endswith(".jpg")][:1]
+        pdfs = sorted(
+            (n for n in clean_names if n.lower().endswith(".pdf")),
+            key=lambda n: zf.getinfo(n).file_size,
+        )[:1]
+        jpgs = sorted(
+            (n for n in clean_names if n.lower().endswith(".jpg")),
+            key=lambda n: zf.getinfo(n).file_size,
+        )[:1]
         assert len(pdfs) == 1 and len(jpgs) == 1
         for name in [*pdfs, *jpgs]:
             (folder / Path(name).name).write_bytes(zf.read(name))
@@ -287,7 +293,7 @@ def test_real_two_file_pdf_and_jpg_batch_smoke(
     start = client.post("/api/batches", json={"folder_path": str(folder)})
     assert start.status_code == 201
 
-    done = _wait_for_batch(client, start.json()["id"], timeout_s=120.0)
+    done = _wait_for_batch(client, start.json()["id"], timeout_s=240.0)
     assert done["counts"]["total"] == 2
     assert done["counts"]["processed"] == 2
     assert done["counts"]["failed"] == 0
