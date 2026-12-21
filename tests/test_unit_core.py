@@ -23,8 +23,8 @@ from rana.pipeline import (
 )
 from rana.providers import (
     ProviderRoutePlan,
+    _MistralReceipt,
     _parse_json_reply,
-    _strict_schema_for_mistral,
     plan_provider_route,
 )
 from rana.quality import (
@@ -619,7 +619,7 @@ def test_parse_json_reply_and_strict_schema_for_mistral() -> None:
     with pytest.raises(ValueError, match="Expected JSON object"):
         _parse_json_reply("[1, 2, 3]")
 
-    schema = _strict_schema_for_mistral()
+    schema = _MistralReceipt.model_json_schema()
     assert "raw_text" not in schema["properties"]
     assert "raw_text" not in schema.get("required", [])
     assert schema["additionalProperties"] is False
@@ -639,6 +639,9 @@ def test_parse_settings_defaults_and_blank_env_strings(
         "RANA_S3_REGION",
         "RANA_PROVIDER",
         "RANA_ENRICHMENT_ENABLED",
+        "RANA_ENRICHMENT_MODE",
+        "OLLAMA_API_KEY",
+        "MISTRAL_API_KEY",
         "RANA_PROVIDER_TIMEOUT_S",
         "RANA_LONG_RECEIPT_PX",
         "RANA_LONG_RECEIPT_RATIO",
@@ -653,7 +656,7 @@ def test_parse_settings_defaults_and_blank_env_strings(
     for name in names:
         monkeypatch.delenv(name, raising=False)
     defaults = parse_settings()
-    assert defaults == Settings()
+    assert defaults == Settings(fx_refresh_interval_s=86400.0)
 
     for name, value in {
         "RANA_DB_PATH": "  ",
@@ -945,7 +948,9 @@ def test_resolve_enrichment_result_preserves_ok_local_on_cloud_fallback() -> Non
         provider="gemini",
         fallback_from=None,
         enrichment_error=None,
-        extraction=ReceiptExtraction(merchant="NEW", total=12.0),
+        extraction=ReceiptExtraction(
+            merchant="NEW", total=12.0, line_items=[LineItem(name="Tea", price=12.0)]
+        ),
     )
     assert resolve_enrichment_result(existing, direct) == direct
 
@@ -1073,3 +1078,52 @@ def test_batch_pure_helpers_and_validate_media_bytes() -> None:
         validate_media_bytes(
             b"not a media file", filename="x.txt", content_type="text/plain"
         )
+
+
+def test_parse_receipt_text_spaced_decimals_split_items_and_discount_summary() -> None:
+    raw = (
+        "CAM ASIA SUPERMARKET\n"
+        "1234 SE POWELL BLVD\n"
+        "03. 14. 25\n"
+        "LIVE DUNGENESS CRAB\n"
+        "100 9.49\n"
+        "BOK CHOY 2. 50\n"
+        "COUPON -1.00\n"
+        "TOTAL DISCOUNT 1.00\n"
+        "DISCOUNT 1.00\n"
+        "TOTAL\n"
+        "52.98\n"
+    )
+    ext = parse_receipt_text(raw)
+    assert [(it.name, it.price) for it in ext.line_items] == [
+        ("LIVE DUNGENESS CRAB", 9.49),
+        ("BOK CHOY", 2.50),
+        ("COUPON", -1.00),
+    ]
+    assert all(it.name != "100" and it.name != "TOTAL" for it in ext.line_items)
+    assert ext.receipt_date is None  # 03. 14. 25 was not mangled into a price
+
+    spaced_total = parse_receipt_text("CAM ASIA SUPERMARKET\nMILK 2. 50\nTOTAL $52. 98\n")
+    assert spaced_total.total == 52.98
+    assert [(it.name, it.price) for it in spaced_total.line_items] == [("MILK", 2.50)]
+
+
+def test_dotted_date_and_phone_prefix_are_not_paired_as_prices() -> None:
+    dated = parse_receipt_text("ACME MART\nEGGS 2.20\nFRESH CRAB\n03. 14. 25\nTOTAL 9.49")
+    phone = parse_receipt_text(
+        "ACME MART\nEGGS 2.20\nFRESH CRAB\n(123) 456-7890 9.49\nTOTAL 9.49"
+    )
+
+    assert [(item.name, item.price) for item in dated.line_items] == [("EGGS", 2.2)]
+    assert [(item.name, item.price) for item in phone.line_items] == [("EGGS", 2.2)]
+
+
+def test_enrichment_auto_when_cloud_key_present(monkeypatch: pytest.MonkeyPatch) -> None:
+    for k in ("RANA_ENRICHMENT_ENABLED", "RANA_ENRICHMENT_MODE", "OLLAMA_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    assert parse_settings().enrichment_mode == "off"
+    monkeypatch.setenv("MISTRAL_API_KEY", "k")
+    assert parse_settings().enrichment_mode == "auto"
+    monkeypatch.setenv("RANA_ENRICHMENT_ENABLED", "false")
+    assert parse_settings().enrichment_mode == "off"

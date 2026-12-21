@@ -20,7 +20,7 @@ from rana.schemas import (
     ReceiptPatchIn,
     ReceiptStatus,
 )
-from rana.storage import UnsupportedMediaError
+from rana.storage import ReceiptEditConflictError, UnsupportedMediaError
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
@@ -222,8 +222,37 @@ def patch_receipt(
         return pipe.patch_receipt(receipt_id, payload)
     except ReceiptNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ReceiptEditConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.put("/api/receipts/{receipt_id}/address-approval", response_model=ReceiptOut)
+async def approve_receipt_address(
+    receipt_id: int, pipe: ReceiptPipeline = Depends(get_pipeline)
+) -> ReceiptOut:
+    return await _set_address_approval(pipe, receipt_id, approved=True)
+
+
+@router.delete("/api/receipts/{receipt_id}/address-approval", response_model=ReceiptOut)
+async def revoke_receipt_address(
+    receipt_id: int, pipe: ReceiptPipeline = Depends(get_pipeline)
+) -> ReceiptOut:
+    return await _set_address_approval(pipe, receipt_id, approved=False)
+
+
+async def _set_address_approval(
+    pipe: ReceiptPipeline, receipt_id: int, *, approved: bool
+) -> ReceiptOut:
+    try:
+        return await run_in_threadpool(
+            pipe.set_address_approval, receipt_id, approved=approved
+        )
+    except ReceiptNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.delete("/api/receipts/{receipt_id}")

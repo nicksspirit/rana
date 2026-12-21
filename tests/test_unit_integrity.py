@@ -110,7 +110,33 @@ def test_evaluate_totals_mismatch_discounts_tax_fees_and_missing_total() -> None
         total=12.00,
     )
     assert bad.mismatch is True
-    assert "differs from total" in (bad.reason or "")
+    assert bad.reason == "Items sum ($9.00) differs from total ($12.00) by $3.00"
+
+    # Non-zero tax and fees mention actual components
+    bad_with_tax = evaluate_totals_mismatch(
+        [LineItem(name="MILK", price=5.00)],
+        subtotal=5.00,
+        tax=0.50,
+        fees=0.0,
+        total=7.00,
+    )
+    assert bad_with_tax.mismatch is True
+    assert (
+        bad_with_tax.reason == "Items + tax ($5.50) differs from total ($7.00) by $1.50"
+    )
+
+    bad_with_both = evaluate_totals_mismatch(
+        [LineItem(name="MILK", price=5.00)],
+        subtotal=5.00,
+        tax=0.50,
+        fees=0.25,
+        total=7.00,
+    )
+    assert bad_with_both.mismatch is True
+    assert (
+        bad_with_both.reason
+        == "Items + tax + fees ($5.75) differs from total ($7.00) by $1.25"
+    )
 
 
 def test_apply_sticky_edits_preserves_human_overrides() -> None:
@@ -190,3 +216,31 @@ def test_review_routing_precedence_and_confidence() -> None:
     d2 = evaluate_review_routing("partial", 0.50, True, "suspected_duplicate", False)
     assert d2.review_reason == "low_confidence"
     assert d2.excluded_from_stats is True
+
+
+def test_normalize_address_key_accepts_lot_designators() -> None:
+    assert (
+        normalize_address_key("Plot 1095 Umar Shuaibu Avenue, Wuye, Abuja")
+        == "plot 1095 umar shuaibu ave"
+    )
+    assert normalize_address_key("No. 5 Adetokunbo Ademola Street") == (
+        "no 5 adetokunbo ademola st"
+    )
+    # A designator with no street, and non-street prefixes, are still rejected.
+    assert normalize_address_key("Plot 12") is None
+    assert normalize_address_key("Plot Avenue Road") is None
+    assert normalize_address_key("Suite 200 Main St") is None
+
+
+def test_approved_lenient_address_key_only_applies_when_approved() -> None:
+    from rana.integrity import lenient_address_key
+
+    assert normalize_address_key("ACCRA MALL") is None
+    assert lenient_address_key("ACCRA MALL, Tetteh Quarshie") == (
+        "accra mall tetteh quarshie"
+    )
+    approved = {"accra mall"}
+    assert normalize_address_key("Accra  Mall", approved) == "accra mall"
+    assert normalize_address_key("Kotoka Airport", approved) is None
+    # A strict street address is unaffected by the approved set.
+    assert normalize_address_key("123 Main Street", approved) == "123 main st"

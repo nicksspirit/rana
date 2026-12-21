@@ -4,13 +4,21 @@ import math
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 ReceiptStatus = Literal["ok", "unreadable", "partial"]
 HighlightKind = Literal["merchant", "address", "date", "item", "tax", "total", "text"]
 BatchStatus = Literal["queued", "running", "completed", "completed_with_errors", "failed"]
 ItemType = Literal["grocery", "restaurant", "other"]
 NormalizationStatus = Literal["pending", "matched", "unknown", "failed"]
+EnrichmentBadgeStatus = Literal[
+    "local_ok",
+    "queued",
+    "enriching",
+    "deferred_offline",
+    "enriched",
+    "kept_local",
+]
 DuplicateStatus = Literal[
     "checked_clear",
     "suspected_duplicate",
@@ -66,8 +74,13 @@ class LineItem(BaseModel):
     ocr_name: str | None = None
     name_manually_edited: bool = False
     price: float | None = None
+    price_usd: float | None = None
+    # Nested receipts: price is the final price; list_price - discount should equal it.
+    list_price: float | None = None
+    discount: float | None = None
     ocr_price: float | None = None
     price_manually_edited: bool = False
+    manually_added: bool = False
     quantity: float | None = None
     unit: str | None = None
     raw_line: str | None = None
@@ -90,6 +103,7 @@ class ReceiptExtraction(BaseModel):
     tax: float | None = None
     fees: float | None = None
     total: float | None = None
+    currency: str | None = None
     card_last4: str | None = None
     line_items: list[LineItem] = Field(default_factory=list)
     readable: bool = True
@@ -98,6 +112,13 @@ class ReceiptExtraction(BaseModel):
     @classmethod
     def _validate_card_last4(cls, v: Any) -> str | None:
         return _normalize_card_last4(v)
+
+    @model_validator(mode="after")
+    def _fold_nested_items(self) -> ReceiptExtraction:
+        from rana.nested import collapse_nested_items
+
+        self.line_items = collapse_nested_items(self.line_items, self.raw_text)
+        return self
 
 
 class ChunkRecord(BaseModel):
@@ -112,6 +133,17 @@ class ChunkRecord(BaseModel):
 
 
 class ReceiptOut(BaseModel):
+    address_key: str | None = None
+    address_approved: bool = False
+    currency: str = "USD"
+    fx_usd_per_unit: float = 1.0
+    subtotal_usd: float | None = None
+    tax_usd: float | None = None
+    fees_usd: float | None = None
+    total_usd: float | None = None
+    total_display: str | None = None
+    total_usd_display: str | None = None
+
     id: int
     status: ReceiptStatus
     unreadable_reason: str | None = None
@@ -155,6 +187,8 @@ class ReceiptOut(BaseModel):
     ocr_total: float | None = None
     is_manual_edit: bool = False
     missing_image: bool = False
+    enrichment_status: EnrichmentBadgeStatus = "local_ok"
+    enrichment_label: str = "Local OK"
     created_at: str
     updated_at: str
 
@@ -291,6 +325,14 @@ class LineItemPatchIn(BaseModel):
     canonical_name: str | None = None
     parent_category: str | None = None
     subcategory: str | None = None
+    added: bool = False
+    removed: bool = False
+
+    @model_validator(mode="after")
+    def _added_needs_a_name(self) -> LineItemPatchIn:
+        if self.added and not (self.name or "").strip():
+            raise ValueError("A new item needs a name")
+        return self
 
 
 class ReceiptPatchIn(BaseModel):
@@ -301,6 +343,7 @@ class ReceiptPatchIn(BaseModel):
     tax: float | None = None
     fees: float | None = None
     total: float | None = None
+    currency: str | None = None
     card_last4: str | None = None
     line_items: list[LineItemPatchIn] | None = None
 

@@ -308,6 +308,11 @@ def restore_paired_backup(
                 src_conn = sqlite3.connect(str(tmp_db), timeout=_SQLITE_TIMEOUT_S)
                 dst_conn = sqlite3.connect(str(db_path), timeout=_SQLITE_TIMEOUT_S)
                 try:
+                    # Leases in a backup cannot authorize a worker on the restored DB.
+                    with src_conn:
+                        src_conn.execute(
+                            "UPDATE enrichment_jobs SET attempt_token = NULL"
+                        )
                     src_conn.backup(dst_conn)
                 finally:
                     dst_conn.close()

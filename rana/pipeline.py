@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Protocol
 
 from PIL import Image, ImageOps
 
 from rana.chunking import ImageChunk, dedupe_chunk_items, slice_receipt_image
-from rana.config import Settings
+from rana.config import LOCAL_PROVIDER_NAME, Settings
+from rana.enrichment import EnrichmentWorker, plan_enrichment_stage
 from rana.filestore import FileStore, make_storage_key
 from rana.integrity import (
     apply_sticky_edits,
@@ -76,24 +78,38 @@ class _ProcessedImage:
     enrichment_error: str | None
     extraction: ReceiptExtraction
     chunks: tuple[ChunkRecord, ...] = ()
+    is_pixel_defect: bool = False
+
+
+class ByteCache(Protocol):
+    def get(self, key: str) -> bytes | None: ...
+
+    def set(self, key: str, value: bytes, *, ttl_s: int | None = None) -> None: ...
 
 
 def resolve_enrichment_result(
     existing: ReceiptOut,
     processed: _ProcessedImage,
 ) -> _ProcessedImage:
-    """Preserve an existing good extraction when a cloud enrichment attempt falls back."""
-    if (
-        processed.fallback_from is not None
-        and existing.status == "ok"
-        and existing.provider != processed.provider
-    ):
+    """Preserve an existing good extraction when a reprocess would lose it."""
+    fallback_from = processed.fallback_from
+    error = processed.enrichment_error
+    fell_back = fallback_from is not None and existing.provider != processed.provider
+    lost_items = any(it.price is not None for it in existing.line_items) and not any(
+        it.price is not None for it in processed.extraction.line_items
+    )
+    if lost_items:
+        fallback_from = fallback_from or processed.provider
+        error = error or (
+            f"{processed.provider} returned no priced items; kept the previous read"
+        )
+    if lost_items or (fell_back and existing.status == "ok"):
         return _ProcessedImage(
             status=existing.status,
             unreadable_reason=existing.unreadable_reason,
             provider=existing.provider,
-            fallback_from=processed.fallback_from,
-            enrichment_error=processed.enrichment_error,
+            fallback_from=fallback_from,
+            enrichment_error=error,
             extraction=existing.to_extraction(),
             chunks=tuple(existing.chunks),
         )
@@ -101,18 +117,21 @@ def resolve_enrichment_result(
 
 
 _WORKING_MAX_WIDTH = 1400
+_CLOUD_MAX_WIDTH = 1800
 
 
-def _prepare_working_image(image_bytes: bytes, mime_type: str) -> tuple[bytes, str]:
+def _prepare_working_image(
+    image_bytes: bytes, mime_type: str, *, max_width: int = _WORKING_MAX_WIDTH
+) -> tuple[bytes, str]:
     """Normalize EXIF orientation and cap working width for fast CPU OCR."""
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
             orientation = img.getexif().get(274, 1)
             work = ImageOps.exif_transpose(img)
-            resized = work.width > _WORKING_MAX_WIDTH
+            resized = work.width > max_width
             if resized:
-                new_h = max(1, round(work.height * (_WORKING_MAX_WIDTH / work.width)))
-                work = work.resize((_WORKING_MAX_WIDTH, new_h), Image.Resampling.LANCZOS)
+                new_h = max(1, round(work.height * (max_width / work.width)))
+                work = work.resize((max_width, new_h), Image.Resampling.LANCZOS)
             if orientation == 1 and not resized:
                 return image_bytes, mime_type
 
@@ -421,16 +440,56 @@ class ReceiptPipeline:
         repo: ReceiptRepository,
         registry: ProviderRegistry,
         embedder: EmbeddingProvider | None = None,
+        enrichment_worker: EnrichmentWorker | None = None,
+        cache: ByteCache | None = None,
     ) -> None:
         self.settings = settings
         self.file_store = file_store
         self.repo = repo
         self.registry = registry
         self.embedder: EmbeddingProvider = embedder or LocalNgramEmbeddingProvider()
+        self.enrichment_worker = enrichment_worker
+        self.cache = cache
+
+    def prepare_cloud_image(
+        self, image_bytes: bytes, mime_type: str
+    ) -> tuple[bytes, str]:
+        return _prepare_working_image(image_bytes, mime_type, max_width=_CLOUD_MAX_WIDTH)
+
+    def _maybe_enqueue_enrichment(
+        self,
+        receipt: ReceiptOut,
+        *,
+        requested_provider: str | None,
+        is_pixel_defect: bool,
+    ) -> ReceiptOut:
+        if self.enrichment_worker is None:
+            return receipt
+        if requested_provider is not None and requested_provider != LOCAL_PROVIDER_NAME:
+            return receipt
+        plan = plan_enrichment_stage(
+            receipt,
+            mode=self.settings.enrichment_mode,
+            configured_providers=self.settings.enrichment_providers,
+            is_pixel_defect=is_pixel_defect,
+        )
+        if plan.should_enqueue and self.enrichment_worker.enqueue(
+            receipt.id,
+            receipt.image_sha256,
+            trigger_reason=plan.reason,
+            providers=plan.providers,
+        ):
+            return self.repo.get(receipt.id) or receipt
+        return receipt
 
     def _normalize_saved_receipt(
-        self, receipt: ReceiptOut, *, ocr_reran: bool = False
+        self,
+        receipt: ReceiptOut,
+        *,
+        ocr_reran: bool = False,
+        guard_snapshot: bool = False,
     ) -> ReceiptOut:
+        expected = receipt if guard_snapshot else None
         store_type = classify_store_type(receipt.merchant, receipt.raw_text)
         if receipt.status == "unreadable" or not receipt.line_items:
             updated = self.repo.apply_receipt_normalization(
@@ -439,9 +498,12 @@ class ReceiptPipeline:
                 normalization_failed=False,
                 normalization_error=None,
                 item_updates=(),
+                expected_receipt=expected,
             )
+            if guard_snapshot and updated is None:
+                return receipt
             return self._evaluate_and_apply_integrity(
-                updated or receipt, ocr_reran=ocr_reran
+                updated or receipt, ocr_reran=ocr_reran, guard_snapshot=guard_snapshot
             )
 
         try:
@@ -495,9 +557,7 @@ class ReceiptPipeline:
                 normalization_failed=False,
                 normalization_error=None,
                 item_updates=updates,
-            )
-            return self._evaluate_and_apply_integrity(
-                updated or receipt, ocr_reran=ocr_reran
+                expected_receipt=expected,
             )
         except Exception as exc:
             err_msg = str(exc) or exc.__class__.__name__
@@ -527,21 +587,30 @@ class ReceiptPipeline:
                 normalization_failed=True,
                 normalization_error=err_msg,
                 item_updates=failed_updates,
+                expected_receipt=expected,
             )
-            return self._evaluate_and_apply_integrity(
-                updated or receipt, ocr_reran=ocr_reran
-            )
+        if guard_snapshot and updated is None:
+            return receipt
+        return self._evaluate_and_apply_integrity(
+            updated or receipt, ocr_reran=ocr_reran, guard_snapshot=guard_snapshot
+        )
 
     def _evaluate_and_apply_integrity(
-        self, receipt: ReceiptOut, *, ocr_reran: bool = False
+        self,
+        receipt: ReceiptOut,
+        *,
+        ocr_reran: bool = False,
+        guard_snapshot: bool = False,
     ) -> ReceiptOut:
         candidates = self.repo.list_duplicate_candidates()
+        approved = self.repo.approved_address_keys()
         dup_res = evaluate_duplicate_check(
             receipt.address,
             receipt.receipt_date,
             receipt.total,
             candidates,
             self_id=receipt.id,
+            approved_address_keys=approved,
         )
         totals_res = evaluate_totals_mismatch(
             receipt.line_items,
@@ -570,7 +639,7 @@ class ReceiptPipeline:
         updated = self.repo.apply_receipt_integrity(
             receipt.id,
             ocr_confidence=ocr_conf,
-            normalized_address=normalize_address_key(receipt.address),
+            normalized_address=normalize_address_key(receipt.address, approved),
             duplicate_status=dup_res.status,
             duplicate_of_receipt_id=dup_res.duplicate_of_id,
             duplicate_skip_reason=dup_res.skip_reason,
@@ -581,6 +650,7 @@ class ReceiptPipeline:
             excluded_from_stats=review_dec.excluded_from_stats,
             missing_image=missing_img,
             ocr_reran=ocr_reran,
+            expected_receipt=receipt if guard_snapshot else None,
         )
         return updated or receipt
 
@@ -698,6 +768,7 @@ class ReceiptPipeline:
                 enrichment_error=None,
                 extraction=ReceiptExtraction(readable=False),
                 chunks=(),
+                is_pixel_defect=True,
             )
 
         try:
@@ -839,7 +910,15 @@ class ReceiptPipeline:
             if existing := self.repo.find_by_sha256(sha256):
                 return existing, False
             raise
-        return self._normalize_saved_receipt(created), True
+        final = self._normalize_saved_receipt(created)
+        return (
+            self._maybe_enqueue_enrichment(
+                final,
+                requested_provider=provider,
+                is_pixel_defect=processed.is_pixel_defect,
+            ),
+            True,
+        )
 
     def retake(
         self,
@@ -907,7 +986,12 @@ class ReceiptPipeline:
         ):
             self.file_store.delete(prev.image_path)
         refreshed = self.repo.get(receipt_id) or updated
-        return self._normalize_saved_receipt(refreshed, ocr_reran=True)
+        final = self._normalize_saved_receipt(refreshed, ocr_reran=True)
+        return self._maybe_enqueue_enrichment(
+            final,
+            requested_provider=provider,
+            is_pixel_defect=processed.is_pixel_defect,
+        )
 
     def reattach(
         self,
@@ -976,7 +1060,82 @@ class ReceiptPipeline:
             if current is None:
                 raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
             return current
+        if target.provider != LOCAL_PROVIDER_NAME:
+            self.repo.finish_enrichment_job(
+                receipt_id,
+                existing.image_sha256,
+                status="succeeded",
+                winning_provider=target.provider,
+                decision_reason="manual_sync_enrich",
+                last_error=None,
+            )
         return self._normalize_saved_receipt(updated, ocr_reran=True)
+
+    def queue_backlog_enrichment(self, receipt_id: int) -> ReceiptOut:
+        receipt = self.repo.get(receipt_id)
+        if receipt is None:
+            raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
+        if receipt.backlog_status != "pending" or not receipt.needs_review:
+            raise ValueError(
+                "Only receipts awaiting review can be reprocessed with cloud"
+            )
+        if receipt.missing_image:
+            raise ValueError("Re-attach the original before reprocessing with cloud")
+        providers = tuple(
+            name
+            for name in self.settings.enrichment_providers
+            if (provider := self.registry.providers.get(name)) is not None
+            and provider.kind == "cloud"
+            and provider.status()[0]
+        )
+        if not providers or self.enrichment_worker is None:
+            raise ValueError("No cloud enrichment provider is configured")
+        queued = self.enrichment_worker.enqueue(
+            receipt.id,
+            receipt.image_sha256,
+            trigger_reason="manual_backlog",
+            providers=providers,
+            force=True,
+        )
+        current = self.repo.get(receipt_id)
+        if (
+            current
+            and current.image_sha256 == receipt.image_sha256
+            and (
+                queued
+                or current.enrichment_status
+                in {"queued", "enriching", "deferred_offline"}
+            )
+        ):
+            return current
+        raise ValueError("Receipt changed. Refresh the backlog before trying again")
+
+    def fold_nested_receipts(self) -> list[int]:
+        """Repair stored receipts whose list/discount/final-price blocks were split."""
+        changed = self.repo.fold_nested_items()
+        for rid in changed:
+            receipt = self.repo.get(rid)
+            if receipt is not None:
+                self._evaluate_and_apply_integrity(receipt)
+        return changed
+
+    def set_address_approval(self, receipt_id: int, *, approved: bool) -> ReceiptOut:
+        """Trust (or stop trusting) this receipt's address text for duplicate checks."""
+        receipt = self.repo.get(receipt_id)
+        if receipt is None:
+            raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
+        if not receipt.address or not receipt.address.strip():
+            raise ValueError("Receipt has no address to approve")
+        if approved:
+            key = self.repo.approve_address(receipt.address)
+        else:
+            key = self.repo.revoke_address(receipt.address)
+        # Every receipt at the same place gets re-evaluated with the new rule.
+        for rid in self.repo.receipt_ids_for_address_key(key or ""):
+            sibling = self.repo.get(rid)
+            if sibling is not None:
+                self._evaluate_and_apply_integrity(sibling)
+        return self.repo.get(receipt_id) or receipt
 
     def reprocess_saved(self, receipt_id: int) -> ReceiptOut:
         receipt = self.repo.get(receipt_id)
@@ -989,7 +1148,9 @@ class ReceiptPipeline:
         if updated is None:
             raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
         self.repo.refresh_suggested_aliases()
-        return self._normalize_saved_receipt(updated, ocr_reran=False)
+        # Adding or removing rows changes the sum, so an earlier approval is rechecked.
+        rows_changed = any(it.added or it.removed for it in patch.line_items or [])
+        return self._normalize_saved_receipt(updated, ocr_reran=rows_changed)
 
     def delete_receipt(self, receipt_id: int) -> bool:
         image_path = self.repo.delete_receipt(receipt_id)
@@ -1031,6 +1192,17 @@ class ReceiptPipeline:
 
     def get_highlights(self, receipt_id: int) -> ReceiptHighlightsOut:
         receipt, image_bytes = self.read_media(receipt_id)
+        cache_key = f"highlights:v1:{receipt.image_sha256}:{_WORKING_MAX_WIDTH}"
+        if self.cache is not None and (cached := self.cache.get(cache_key)) is not None:
+            payload = json.loads(cached.decode("utf-8"))
+            return ReceiptHighlightsOut(
+                receipt_id=receipt.id,
+                provider="ocria-nano",
+                image_width=int(payload["w"]),
+                image_height=int(payload["h"]),
+                boxes=build_highlight_boxes(payload["boxes"], receipt),
+            )
+
         local_provider = self.registry.providers.get("ocria-nano")
         if receipt.mime_type == "application/pdf":
             if local_provider is not None and hasattr(
@@ -1054,6 +1226,14 @@ class ReceiptPipeline:
                 with Image.open(io.BytesIO(work_bytes)) as img:
                     img_w, img_h = img.size
                 raw_boxes = []
+
+        if self.cache is not None:
+            self.cache.set(
+                cache_key,
+                json.dumps({"w": img_w, "h": img_h, "boxes": list(raw_boxes)}).encode(
+                    "utf-8"
+                ),
+            )
 
         return ReceiptHighlightsOut(
             receipt_id=receipt.id,

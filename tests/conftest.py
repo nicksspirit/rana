@@ -191,7 +191,7 @@ def app_factory(tmp_path: Path):
             default_timeout_s=provider_timeout_s,
         )
         app = create_app(settings=settings, registry=registry)
-        client = stack.enter_context(TestClient(app))
+        client = stack.enter_context(TestClient(app, client=("127.0.0.1", 50000)))
         return client, settings, registry
 
     try:

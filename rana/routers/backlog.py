@@ -54,6 +54,18 @@ def reopen_backlog_receipt(
     return updated
 
 
+@router.post("/api/backlog/{receipt_id}/reprocess-cloud", status_code=202)
+async def reprocess_backlog_with_cloud(
+    receipt_id: int, pipe: ReceiptPipeline = Depends(get_pipeline)
+) -> ReceiptOut:
+    try:
+        return await run_in_threadpool(pipe.queue_backlog_enrichment, receipt_id)
+    except ReceiptNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.post("/api/backlog/{receipt_id}/reprocess", response_model=ReceiptOut)
 async def reprocess_backlog_receipt(
     receipt_id: int,

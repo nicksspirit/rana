@@ -6,7 +6,9 @@ from fastapi import Request
 
 from rana.batch import BatchRunner
 from rana.config import Settings
+from rana.enrichment import EnrichmentWorker
 from rana.filestore import FileStore
+from rana.fx import FxRefresher
 from rana.pipeline import ReceiptPipeline
 from rana.providers import ProviderRegistry
 from rana.storage import ReceiptRepository
@@ -20,6 +22,8 @@ class AppContainer:
     registry: ProviderRegistry
     pipeline: ReceiptPipeline
     batch_runner: BatchRunner
+    enrichment_worker: EnrichmentWorker
+    fx_refresher: FxRefresher
 
 
 def get_container(request: Request) -> AppContainer:
@@ -48,3 +52,7 @@ def get_file_store(request: Request) -> FileStore:
 
 def get_batch_runner(request: Request) -> BatchRunner:
     return get_container(request).batch_runner
+
+
+def get_enrichment_worker(request: Request) -> EnrichmentWorker:
+    return get_container(request).enrichment_worker

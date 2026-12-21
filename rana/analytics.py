@@ -145,6 +145,23 @@ def _receipt_matches_query(receipt: ReceiptOut, q_lower: str) -> bool:
     return any(_item_matches_query(receipt, it, q_lower) for it in receipt.line_items)
 
 
+def _as_usd(receipt: ReceiptOut) -> ReceiptOut:
+    """View a receipt in USD (via the DB's generated columns) so stats never mix units."""
+    if receipt.currency == "USD":
+        return receipt
+    return receipt.model_copy(
+        update={
+            "subtotal": receipt.subtotal_usd,
+            "tax": receipt.tax_usd,
+            "fees": receipt.fees_usd,
+            "total": receipt.total_usd,
+            "line_items": [
+                it.model_copy(update={"price": it.price_usd}) for it in receipt.line_items
+            ],
+        }
+    )
+
+
 def _filter_included_receipts(
     receipts: Sequence[ReceiptOut],
     *,
@@ -155,7 +172,7 @@ def _filter_included_receipts(
     q_clean = q.strip().lower() if q and q.strip() else None
     included: list[ReceiptOut] = []
     excluded_backlog = 0
-    for r in receipts:
+    for r in map(_as_usd, receipts):
         if not _in_date_range(r, date_from, date_to):
             continue
         if r.excluded_from_stats:
@@ -178,7 +195,7 @@ def _iter_matching_items(
 ) -> list[tuple[ReceiptOut, LineItem]]:
     q_clean = q.strip().lower() if q and q.strip() else None
     out: list[tuple[ReceiptOut, LineItem]] = []
-    for r in receipts:
+    for r in map(_as_usd, receipts):
         if not _is_dashboard_included(r):
             continue
         if not _in_date_range(r, date_from, date_to):

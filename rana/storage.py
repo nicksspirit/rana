@@ -5,18 +5,28 @@ import io
 import json
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from PIL import Image, UnidentifiedImageError
 
+from rana.currency import (
+    BASE_CURRENCY,
+    SEED_USD_PER_UNIT,
+    detect_currency,
+    format_amount,
+    normalize_currency,
+)
+from rana.enrichment import EnrichmentJobState, derive_enrichment_badge
 from rana.integrity import (
     AliasEditEvent,
     DuplicateCandidate,
     find_alias_promotion_candidate,
+    lenient_address_key,
     normalize_address_key,
     normalize_date_key,
 )
@@ -44,6 +54,7 @@ from rana.schemas import (
     DuplicateStatus,
     ItemType,
     LineItem,
+    LineItemPatchIn,
     ParentHierarchyOut,
     ReceiptExtraction,
     ReceiptOut,
@@ -56,6 +67,10 @@ from rana.schemas import (
 
 class UnsupportedMediaError(Exception):
     """Raised when uploaded bytes are not a valid JPEG, PNG, or PDF file."""
+
+
+class ReceiptEditConflictError(ValueError):
+    """Raised when a patch targets items that no longer belong to the receipt."""
 
 
 _ALLOWED_IMAGE_FORMATS = {
@@ -278,10 +293,38 @@ CREATE TABLE IF NOT EXISTS receipt_backlog (
     reviewed_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS enrichment_jobs (
+    receipt_id INTEGER PRIMARY KEY REFERENCES receipts(id) ON DELETE CASCADE,
+    image_sha256 TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN (
+        'queued', 'running', 'succeeded', 'kept_local', 'exhausted'
+    )),
+    trigger_reason TEXT NOT NULL,
+    providers_json TEXT NOT NULL,
+    provider_index INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    force INTEGER NOT NULL DEFAULT 0,
+    next_run_at REAL NOT NULL DEFAULT 0.0,
+    lease_expires_at REAL NOT NULL DEFAULT 0.0,
+    attempt_token TEXT,
+    winning_provider TEXT,
+    decision_reason TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_batch_items_batch_status ON batch_items(batch_id, status,
 position);
 CREATE INDEX IF NOT EXISTS idx_backlog_status ON receipt_backlog(review_status, added_at);
+CREATE INDEX IF NOT EXISTS idx_enrichment_jobs_due
+    ON enrichment_jobs(status, next_run_at, lease_expires_at);
 """
+
+_OWNS_ENRICHMENT_ATTEMPT_SQL = """EXISTS (
+    SELECT 1 FROM enrichment_jobs
+    WHERE receipt_id = receipts.id AND status = 'running' AND attempt_token = ?
+)"""
 
 _RECEIPTS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("ocr_confidence", "REAL"),
@@ -304,6 +347,15 @@ _RECEIPTS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("is_manual_edit", "INTEGER NOT NULL DEFAULT 0"),
     ("manual_overrides_json", "TEXT"),
     ("missing_image", "INTEGER NOT NULL DEFAULT 0"),
+    ("currency", "TEXT NOT NULL DEFAULT 'USD'"),
+    ("fx_usd_per_unit", "REAL NOT NULL DEFAULT 1.0"),
+    (
+        "subtotal_usd",
+        "REAL GENERATED ALWAYS AS (ROUND(subtotal * fx_usd_per_unit, 2)) VIRTUAL",
+    ),
+    ("tax_usd", "REAL GENERATED ALWAYS AS (ROUND(tax * fx_usd_per_unit, 2)) VIRTUAL"),
+    ("fees_usd", "REAL GENERATED ALWAYS AS (ROUND(fees * fx_usd_per_unit, 2)) VIRTUAL"),
+    ("total_usd", "REAL GENERATED ALWAYS AS (ROUND(total * fx_usd_per_unit, 2)) VIRTUAL"),
 )
 
 _SUGGESTED_ALIASES_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -313,10 +365,15 @@ _SUGGESTED_ALIASES_MIGRATIONS: tuple[tuple[str, str], ...] = (
 )
 
 _LINE_ITEMS_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("list_price", "REAL"),
+    ("discount", "REAL"),
+    ("fx_usd_per_unit", "REAL NOT NULL DEFAULT 1.0"),
+    ("price_usd", "REAL GENERATED ALWAYS AS (ROUND(price * fx_usd_per_unit, 2)) VIRTUAL"),
     ("ocr_name", "TEXT"),
     ("name_manually_edited", "INTEGER NOT NULL DEFAULT 0"),
     ("ocr_price", "REAL"),
     ("price_manually_edited", "INTEGER NOT NULL DEFAULT 0"),
+    ("manually_added", "INTEGER NOT NULL DEFAULT 0"),
     ("variant_id", "INTEGER REFERENCES canonical_variants(id) ON DELETE SET NULL"),
     ("canonical_name", "TEXT"),
     ("item_type", "TEXT NOT NULL DEFAULT 'other'"),
@@ -325,6 +382,66 @@ _LINE_ITEMS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("subcategory", "TEXT"),
     ("restaurant_scope_key", "TEXT"),
 )
+
+# Generated columns can only read their own row, so the rate is copied onto each
+# receipt/line item by triggers whenever fx_rates, a receipt's currency, or a new row
+# changes. The *_usd columns are VIRTUAL: computed on read, never stored.
+_FX_SQL = """
+CREATE TABLE IF NOT EXISTS fx_rates (
+    currency TEXT PRIMARY KEY,
+    usd_per_unit REAL NOT NULL CHECK (usd_per_unit > 0),
+    source TEXT NOT NULL,
+    fetched_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS trg_receipts_fx_insert AFTER INSERT ON receipts
+BEGIN
+    UPDATE receipts SET fx_usd_per_unit = CASE WHEN NEW.currency = 'USD' THEN 1.0 ELSE
+        COALESCE((SELECT usd_per_unit FROM fx_rates WHERE currency = NEW.currency), 1.0)
+        END
+    WHERE id = NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_receipts_fx_currency
+AFTER UPDATE OF currency ON receipts
+BEGIN
+    UPDATE receipts SET fx_usd_per_unit = CASE WHEN NEW.currency = 'USD' THEN 1.0 ELSE
+        COALESCE((SELECT usd_per_unit FROM fx_rates WHERE currency = NEW.currency), 1.0)
+        END
+    WHERE id = NEW.id;
+    UPDATE line_items SET fx_usd_per_unit = (
+        SELECT fx_usd_per_unit FROM receipts WHERE id = NEW.id
+    ) WHERE receipt_id = NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_line_items_fx_insert AFTER INSERT ON line_items
+BEGIN
+    UPDATE line_items SET fx_usd_per_unit = COALESCE(
+        (SELECT fx_usd_per_unit FROM receipts WHERE id = NEW.receipt_id), 1.0)
+    WHERE id = NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_fx_rates_insert AFTER INSERT ON fx_rates
+BEGIN
+    UPDATE receipts SET fx_usd_per_unit = NEW.usd_per_unit
+    WHERE currency = NEW.currency AND currency <> 'USD';
+    UPDATE line_items SET fx_usd_per_unit = NEW.usd_per_unit
+    WHERE receipt_id IN (SELECT id FROM receipts WHERE currency = NEW.currency)
+      AND NEW.currency <> 'USD';
+END;
+CREATE TRIGGER IF NOT EXISTS trg_fx_rates_update AFTER UPDATE OF usd_per_unit ON fx_rates
+BEGIN
+    UPDATE receipts SET fx_usd_per_unit = NEW.usd_per_unit
+    WHERE currency = NEW.currency AND currency <> 'USD';
+    UPDATE line_items SET fx_usd_per_unit = NEW.usd_per_unit
+    WHERE receipt_id IN (SELECT id FROM receipts WHERE currency = NEW.currency)
+      AND NEW.currency <> 'USD';
+END;
+"""
+
+_APPROVED_ADDRESSES_SQL = """
+CREATE TABLE IF NOT EXISTS approved_addresses (
+    address_key TEXT PRIMARY KEY,
+    address_text TEXT NOT NULL,
+    approved_at TEXT NOT NULL
+);
+"""
 
 _POST_MIGRATION_INDEXES_SQL = """
 CREATE INDEX IF NOT EXISTS idx_receipts_dup_lookup ON receipts(normalized_address,
@@ -341,10 +458,19 @@ def _apply_additive_columns(
     table: str,
     migrations: tuple[tuple[str, str], ...],
 ) -> None:
-    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_xinfo({table})").fetchall()}
     for col_name, col_def in migrations:
         if col_name not in existing:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+
+
+def _extraction_currency(extraction: ReceiptExtraction) -> str:
+    if extraction.currency:
+        try:
+            return normalize_currency(extraction.currency)
+        except ValueError:
+            pass
+    return detect_currency(extraction.raw_text) or BASE_CURRENCY
 
 
 def summarize_chunk_counts(
@@ -372,6 +498,25 @@ _DUP_STATUS_MAP: dict[str, DuplicateStatus] = {
 }
 
 
+def _currency_fields(row: Mapping[str, Any]) -> dict[str, Any]:
+    keys = row.keys()
+    code = row["currency"] if "currency" in keys else BASE_CURRENCY
+
+    def usd(name: str) -> Any:
+        return row[f"{name}_usd"] if f"{name}_usd" in keys else row[name]
+
+    return {
+        "currency": code,
+        "fx_usd_per_unit": row["fx_usd_per_unit"] if "fx_usd_per_unit" in keys else 1.0,
+        "subtotal_usd": usd("subtotal"),
+        "tax_usd": usd("tax"),
+        "fees_usd": usd("fees"),
+        "total_usd": usd("total"),
+        "total_display": format_amount(row["total"], code),
+        "total_usd_display": format_amount(usd("total"), BASE_CURRENCY),
+    }
+
+
 def _row_to_receipt_out(
     row: Mapping[str, Any],
     item_rows: Sequence[Mapping[str, Any]],
@@ -379,10 +524,18 @@ def _row_to_receipt_out(
     *,
     duplicate: bool = False,
     backlog_row: Mapping[str, Any] | None = None,
+    enrichment_row: Mapping[str, Any] | None = None,
+    address_approved: bool = False,
 ) -> ReceiptOut:
     rid = int(row["id"])
     raw_dup_status = str(row["dup_check_status"] or "checked_clear")
     dup_status: DuplicateStatus = _DUP_STATUS_MAP.get(raw_dup_status, "checked_clear")
+    ej_source = (
+        row if enrichment_row is None and "ej_status" in row.keys() else enrichment_row
+    )
+    enrichment_status, enrichment_label = derive_enrichment_badge(
+        row["provider"], row["image_sha256"], ej_source
+    )
     return ReceiptOut(
         id=rid,
         status=row["status"],
@@ -403,6 +556,9 @@ def _row_to_receipt_out(
         tax=row["tax"],
         fees=row["fees"],
         total=row["total"],
+        **_currency_fields(row),
+        address_key=row["normalized_address"],
+        address_approved=address_approved,
         card_last4=row["card_last4"],
         raw_text=row["raw_text"],
         line_items=[
@@ -413,8 +569,12 @@ def _row_to_receipt_out(
                 ocr_name=r["ocr_name"],
                 name_manually_edited=bool(r["name_manually_edited"]),
                 price=r["price"],
+                list_price=r["list_price"] if "list_price" in r.keys() else None,
+                discount=r["discount"] if "discount" in r.keys() else None,
+                price_usd=r["price_usd"] if "price_usd" in r.keys() else r["price"],
                 ocr_price=r["ocr_price"],
                 price_manually_edited=bool(r["price_manually_edited"]),
+                manually_added=bool(r["manually_added"]),
                 quantity=r["quantity"],
                 unit=r["unit"],
                 raw_line=r["raw_line"],
@@ -464,6 +624,8 @@ def _row_to_receipt_out(
         ocr_total=row["ocr_total"],
         is_manual_edit=bool(row["is_manual_edit"]),
         missing_image=bool(row["missing_image"]),
+        enrichment_status=enrichment_status,
+        enrichment_label=enrichment_label,
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -487,8 +649,14 @@ class ReceiptRepository:
                 conn.execute("PRAGMA foreign_keys=ON;")
                 conn.executescript(_SCHEMA_SQL)
                 with conn:
+                    first_currency_run = "currency" not in {
+                        row[1] for row in conn.execute("PRAGMA table_info(receipts)")
+                    }
                     _apply_additive_columns(conn, "receipts", _RECEIPTS_MIGRATIONS)
                     _apply_additive_columns(conn, "line_items", _LINE_ITEMS_MIGRATIONS)
+                    _apply_additive_columns(
+                        conn, "enrichment_jobs", (("attempt_token", "TEXT"),)
+                    )
                     _apply_additive_columns(
                         conn, "suggested_aliases", _SUGGESTED_ALIASES_MIGRATIONS
                     )
@@ -564,6 +732,25 @@ class ReceiptRepository:
                             "item_type, COALESCE(restaurant_scope_key, ''))"
                         )
                     conn.executescript(_POST_MIGRATION_INDEXES_SQL)
+                    conn.executescript(_FX_SQL)
+                    conn.executescript(_APPROVED_ADDRESSES_SQL)
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO fx_rates "
+                        "(currency, usd_per_unit, source, fetched_at) "
+                        "VALUES (?, ?, 'seed', '1970-01-01T00:00:00+00:00')",
+                        list(SEED_USD_PER_UNIT.items()),
+                    )
+                    if first_currency_run:
+                        # One-time: pre-currency receipts all defaulted to USD.
+                        for rid, raw in conn.execute(
+                            "SELECT id, raw_text FROM receipts"
+                        ).fetchall():
+                            code = detect_currency(raw)
+                            if code:
+                                conn.execute(
+                                    "UPDATE receipts SET currency = ? WHERE id = ?",
+                                    (code, rid),
+                                )
                     conn.execute(
                         (
                             "UPDATE receipts SET ocr_total = total WHERE ocr_total IS "
@@ -590,6 +777,23 @@ class ReceiptRepository:
             with conn:
                 yield conn
 
+    @contextmanager
+    def _write_transaction(self) -> Iterator[sqlite3.Connection]:
+        self.initialize()
+        with closing(
+            sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
+        ) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                conn.rollback()
+                raise
+            else:
+                conn.commit()
+
     def _build_receipt_out(
         self, conn: sqlite3.Connection, row: sqlite3.Row, *, duplicate: bool = False
     ) -> ReceiptOut:
@@ -610,8 +814,27 @@ class ReceiptRepository:
             "SELECT review_status, added_at FROM receipt_backlog WHERE receipt_id = ?",
             (rid,),
         ).fetchone()
+        enrichment_row = (
+            row
+            if "ej_status" in row.keys()
+            else conn.execute(
+                (
+                    "SELECT image_sha256 AS ej_sha256, status AS ej_status, "
+                    "attempts AS ej_attempts, winning_provider AS ej_winning_provider, "
+                    "decision_reason AS ej_decision_reason, last_error AS ej_last_error "
+                    "FROM enrichment_jobs WHERE receipt_id = ?"
+                ),
+                (rid,),
+            ).fetchone()
+        )
         return _row_to_receipt_out(
-            row, item_rows, chunk_rows, duplicate=duplicate, backlog_row=backlog_row
+            row,
+            item_rows,
+            chunk_rows,
+            duplicate=duplicate,
+            backlog_row=backlog_row,
+            enrichment_row=enrichment_row,
+            address_approved=self._is_address_approved(conn, row["address"]),
         )
 
     def _insert_children(
@@ -628,18 +851,22 @@ class ReceiptRepository:
                 "ocr_price, price_manually_edited, "
                 "quantity, unit, raw_line, chunk_index, variant_id, canonical_name, "
                 "item_type, normalization_status, "
-                "parent_category, subcategory, restaurant_scope_key"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                "parent_category, subcategory, restaurant_scope_key, manually_added, "
+                "list_price, discount"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                "?, ?)"
             ),
             [
                 (
                     receipt_id,
                     idx,
                     it.name,
-                    it.ocr_name if it.ocr_name is not None else it.name,
+                    it.ocr_name if it.ocr_name or it.manually_added else it.name,
                     1 if it.name_manually_edited else 0,
                     it.price,
-                    it.ocr_price if it.ocr_price is not None else it.price,
+                    it.ocr_price
+                    if it.ocr_price is not None or it.manually_added
+                    else it.price,
                     1 if it.price_manually_edited else 0,
                     it.quantity,
                     it.unit,
@@ -652,6 +879,9 @@ class ReceiptRepository:
                     it.parent_category,
                     it.subcategory,
                     it.restaurant_scope_key,
+                    1 if it.manually_added else 0,
+                    it.list_price,
+                    it.discount,
                 )
                 for idx, it in enumerate(items)
             ],
@@ -695,7 +925,17 @@ class ReceiptRepository:
     def list_receipts(self, limit: int = 100) -> list[ReceiptOut]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM receipts ORDER BY id DESC LIMIT ?", (limit,)
+                (
+                    "SELECT r.*, ej.image_sha256 AS ej_sha256, ej.status AS ej_status, "
+                    "ej.attempts AS ej_attempts, "
+                    "ej.winning_provider AS ej_winning_provider, "
+                    "ej.decision_reason AS ej_decision_reason, "
+                    "ej.last_error AS ej_last_error "
+                    "FROM receipts r "
+                    "LEFT JOIN enrichment_jobs ej ON ej.receipt_id = r.id "
+                    "ORDER BY r.id DESC LIMIT ?"
+                ),
+                (limit,),
             ).fetchall()
             if not rows:
                 return []
@@ -759,9 +999,10 @@ class ReceiptRepository:
                     provider, fallback_from, enrichment_error, merchant, address,
                     receipt_date,
                     subtotal, tax, fees, total, ocr_total, card_last4, raw_text,
-                    chunks_total, chunks_succeeded, chunks_failed, created_at, updated_at
+                    chunks_total, chunks_succeeded, chunks_failed, created_at, updated_at,
+                    currency
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?)
+                ?, ?, ?, ?)
                 """,
                 (
                     status,
@@ -788,6 +1029,7 @@ class ReceiptRepository:
                     chunks_failed,
                     now,
                     now,
+                    _extraction_currency(extraction),
                 ),
             )
             rid = int(cur.lastrowid)
@@ -868,6 +1110,10 @@ class ReceiptRepository:
             )
             conn.execute("DELETE FROM line_items WHERE receipt_id = ?", (receipt_id,))
             conn.execute("DELETE FROM receipt_chunks WHERE receipt_id = ?", (receipt_id,))
+            conn.execute(
+                "DELETE FROM enrichment_jobs WHERE receipt_id = ? AND image_sha256 != ?",
+                (receipt_id, image_sha256),
+            )
             self._insert_children(conn, receipt_id, extraction.line_items, chunks)
             row = conn.execute(
                 "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
@@ -886,6 +1132,8 @@ class ReceiptRepository:
         extraction: ReceiptExtraction,
         chunks: Sequence[ChunkRecord],
         expected_sha256: str | None = None,
+        expected_receipt: ReceiptOut | None = None,
+        expected_attempt: str | None = None,
         ocr_total: float | None = None,
     ) -> ReceiptOut | None:
         now = _utc_now()
@@ -894,12 +1142,23 @@ class ReceiptRepository:
         )
         effective_ocr_total = ocr_total if ocr_total is not None else extraction.total
 
-        with self._connect() as conn:
-            where_clause = (
-                "WHERE id = ?"
-                if expected_sha256 is None
-                else "WHERE id = ? AND image_sha256 = ?"
-            )
+        # A write lock must cover the comparison and the replacement of child rows.
+        connect = (
+            self._write_transaction if expected_receipt is not None else self._connect
+        )
+        with connect() as conn:
+            if expected_receipt is not None:
+                row = conn.execute(
+                    "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
+                ).fetchone()
+                if row is None or self._build_receipt_out(conn, row) != expected_receipt:
+                    return None
+            conditions = ["id = ?"]
+            if expected_sha256 is not None:
+                conditions.append("image_sha256 = ?")
+            if expected_attempt is not None:
+                conditions.append(_OWNS_ENRICHMENT_ATTEMPT_SQL)
+            where_clause = "WHERE " + " AND ".join(conditions)
             params: tuple[Any, ...] = (
                 status,
                 unreadable_reason,
@@ -924,6 +1183,8 @@ class ReceiptRepository:
             )
             if expected_sha256 is not None:
                 params = (*params, expected_sha256)
+            if expected_attempt is not None:
+                params = (*params, expected_attempt)
             cur = conn.execute(
                 f"""
                 UPDATE receipts SET
@@ -1506,13 +1767,20 @@ class ReceiptRepository:
         normalization_failed: bool,
         normalization_error: str | None,
         item_updates: Sequence[tuple[int, NormalizedItemResult]],
+        expected_receipt: ReceiptOut | None = None,
     ) -> ReceiptOut | None:
         now = _utc_now()
-        with self._connect() as conn:
+        connect = (
+            self._write_transaction if expected_receipt is not None else self._connect
+        )
+        with connect() as conn:
             row = conn.execute(
                 "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
             ).fetchone()
-            if row is None:
+            if row is None or (
+                expected_receipt is not None
+                and self._build_receipt_out(conn, row) != expected_receipt
+            ):
                 return None
             conn.execute(
                 """
@@ -1565,11 +1833,12 @@ class ReceiptRepository:
                     "receipts"
                 )
             ).fetchall()
+            approved = self._approved_keys(conn)
             return [
                 DuplicateCandidate(
                     id=int(r["id"]),
                     address_key=r["normalized_address"]
-                    or normalize_address_key(r["address"]),
+                    or normalize_address_key(r["address"], approved),
                     date_key=normalize_date_key(r["receipt_date"]),
                     total=r["total"],
                 )
@@ -1592,13 +1861,20 @@ class ReceiptRepository:
         excluded_from_stats: bool,
         missing_image: bool | None = None,
         ocr_reran: bool = False,
+        expected_receipt: ReceiptOut | None = None,
     ) -> ReceiptOut | None:
         now = _utc_now()
-        with self._connect() as conn:
+        connect = (
+            self._write_transaction if expected_receipt is not None else self._connect
+        )
+        with connect() as conn:
             row = conn.execute(
                 "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
             ).fetchone()
-            if row is None:
+            if row is None or (
+                expected_receipt is not None
+                and self._build_receipt_out(conn, row) != expected_receipt
+            ):
                 return None
             # Preserve explicit user resolution of a suspected duplicate
             current_dup_status = _DUP_STATUS_MAP.get(
@@ -1723,8 +1999,11 @@ class ReceiptRepository:
                     ocr_name=r["ocr_name"],
                     name_manually_edited=bool(r["name_manually_edited"]),
                     price=r["price"],
+                    list_price=r["list_price"],
+                    discount=r["discount"],
                     ocr_price=r["ocr_price"],
                     price_manually_edited=bool(r["price_manually_edited"]),
+                    manually_added=bool(r["manually_added"]),
                     quantity=r["quantity"],
                     unit=r["unit"],
                     raw_line=r["raw_line"],
@@ -1742,6 +2021,108 @@ class ReceiptRepository:
                 for r in item_rows
             ]
             return fields, items
+
+    def fold_nested_items(self) -> list[int]:
+        """Fold stored "Final Price" rows into the item above them. Idempotent."""
+        from rana.nested import FINAL_NAMES, collapse_nested_items
+
+        marks = ",".join("?" for _ in FINAL_NAMES)
+        changed: list[int] = []
+        with self._write_transaction() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT r.* FROM receipts r JOIN line_items li "
+                f"ON li.receipt_id = r.id WHERE LOWER(TRIM(li.name)) IN ({marks})",
+                tuple(FINAL_NAMES),
+            ).fetchall()
+            for row in rows:
+                receipt = self._build_receipt_out(conn, row)
+                folded = collapse_nested_items(receipt.line_items, receipt.raw_text)
+                if len(folded) == len(receipt.line_items):
+                    continue
+                keep = {it.id for it in folded}
+                for old in receipt.line_items:
+                    if old.id not in keep:
+                        conn.execute("DELETE FROM line_items WHERE id = ?", (old.id,))
+                for pos, it in enumerate(folded):
+                    conn.execute(
+                        "UPDATE line_items SET position = ?, price = ?, ocr_price = ?, "
+                        "list_price = ?, discount = ? WHERE id = ?",
+                        (pos, it.price, it.ocr_price, it.list_price, it.discount, it.id),
+                    )
+                changed.append(receipt.id)
+        return changed
+
+    @staticmethod
+    def _approved_keys(conn: sqlite3.Connection) -> frozenset[str]:
+        return frozenset(
+            r[0] for r in conn.execute("SELECT address_key FROM approved_addresses")
+        )
+
+    def approved_address_keys(self) -> frozenset[str]:
+        with self._connect() as conn:
+            return self._approved_keys(conn)
+
+    @staticmethod
+    def _is_address_approved(conn: sqlite3.Connection, address: str | None) -> bool:
+        key = lenient_address_key(address)
+        if key is None:
+            return False
+        return (
+            conn.execute(
+                "SELECT 1 FROM approved_addresses WHERE address_key = ?", (key,)
+            ).fetchone()
+            is not None
+        )
+
+    def approve_address(self, address: str) -> str:
+        key = lenient_address_key(address)
+        if key is None:
+            raise ValueError("Address is empty")
+        with self._write_transaction() as conn:
+            conn.execute(
+                "INSERT INTO approved_addresses (address_key, address_text, approved_at) "
+                "VALUES (?, ?, ?) ON CONFLICT(address_key) DO NOTHING",
+                (key, address.strip(), _utc_now()),
+            )
+        return key
+
+    def revoke_address(self, address: str) -> str | None:
+        key = lenient_address_key(address)
+        if key is None:
+            return None
+        with self._write_transaction() as conn:
+            conn.execute("DELETE FROM approved_addresses WHERE address_key = ?", (key,))
+        return key
+
+    def receipt_ids_for_address_key(self, key: str) -> list[int]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, address FROM receipts WHERE address IS NOT NULL"
+            ).fetchall()
+        return [int(r["id"]) for r in rows if lenient_address_key(r["address"]) == key]
+
+    def fx_currencies(self) -> list[str]:
+        from money.currency import Currency
+
+        return list(Currency.__members__)
+
+    def fx_newest_fetch(self) -> datetime | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT MAX(fetched_at) AS t FROM fx_rates WHERE source <> 'seed'"
+            ).fetchone()
+        return datetime.fromisoformat(row["t"]) if row and row["t"] else None
+
+    def upsert_fx_rates(self, usd_per_unit: Mapping[str, float], *, source: str) -> None:
+        now = _utc_now()
+        with self._write_transaction() as conn:
+            conn.executemany(
+                "INSERT INTO fx_rates (currency, usd_per_unit, source, fetched_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(currency) DO UPDATE SET "
+                "usd_per_unit = excluded.usd_per_unit, source = excluded.source, "
+                "fetched_at = excluded.fetched_at",
+                [(c, r, source, now) for c, r in usd_per_unit.items()],
+            )
 
     def patch_receipt(
         self,
@@ -1773,7 +2154,7 @@ class ReceiptRepository:
         scope_key = store_key if store_type == "restaurant" else None
 
         now = _utc_now()
-        with self._connect() as conn:
+        with self._write_transaction() as conn:
             row = conn.execute(
                 "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
             ).fetchone()
@@ -1841,8 +2222,24 @@ class ReceiptRepository:
                 ),
             )
 
+            if "currency" in patch.model_fields_set:
+                conn.execute(
+                    "UPDATE receipts SET currency = ? WHERE id = ?",
+                    (normalize_currency(patch.currency), receipt_id),
+                )
+
             if patch.line_items:
                 for ip in patch.line_items:
+                    if ip.added or ip.removed:
+                        self._add_or_remove_item(
+                            conn, receipt_id, ip, existing_overrides, store_type
+                        )
+                        conn.execute(
+                            "UPDATE receipts SET is_manual_edit = 1, updated_at = ?, "
+                            "manual_overrides_json = ? WHERE id = ?",
+                            (now, json.dumps(existing_overrides), receipt_id),
+                        )
+                        continue
                     target = None
                     if ip.id is not None:
                         target = conn.execute(
@@ -1858,6 +2255,10 @@ class ReceiptRepository:
                             (receipt_id, ip.position),
                         ).fetchone()
                     if target is None:
+                        if ip.id is not None:
+                            raise ReceiptEditConflictError(
+                                "Receipt items changed; reload before saving edits"
+                            )
                         continue
 
                     supplied_name = (
@@ -1904,8 +2305,9 @@ class ReceiptRepository:
                         continue
 
                     conn.execute(
-                        "UPDATE receipts SET is_manual_edit = 1 WHERE id = ?",
-                        (receipt_id,),
+                        "UPDATE receipts SET is_manual_edit = 1, updated_at = ? "
+                        "WHERE id = ?",
+                        (now, receipt_id),
                     )
                     effective_canon = supplied_canon or (
                         supplied_name if name_changed else target["canonical_name"]
@@ -1992,6 +2394,47 @@ class ReceiptRepository:
                 "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
             ).fetchone()
             return self._build_receipt_out(conn, updated)
+
+    def _add_or_remove_item(
+        self,
+        conn: sqlite3.Connection,
+        receipt_id: int,
+        patch: LineItemPatchIn,
+        overrides: dict[str, Any],
+        store_type: str,
+    ) -> None:
+        """Apply a hand-added or removed row, remembering removals for later scans."""
+        removed: list[dict[str, Any]] = overrides.setdefault("removed_items", [])
+        if patch.removed:
+            row = conn.execute(
+                "SELECT * FROM line_items WHERE id = ? AND receipt_id = ?",
+                (patch.id, receipt_id),
+            ).fetchone()
+            if row is None:
+                raise ReceiptEditConflictError(
+                    "Receipt items changed; reload before saving edits"
+                )
+            removed.append(
+                {
+                    "name": row["name"],
+                    "ocr_name": row["ocr_name"],
+                    "price": row["price"],
+                    "ocr_price": row["ocr_price"],
+                }
+            )
+            conn.execute("DELETE FROM line_items WHERE id = ?", (patch.id,))
+            return
+        name = (patch.name or "").strip()
+        removed[:] = [
+            r for r in removed if (r["name"], r["price"]) != (name, patch.price)
+        ]
+        conn.execute(
+            "INSERT INTO line_items (receipt_id, position, name, price, item_type, "
+            "price_manually_edited, manually_added) SELECT ?, "
+            "COALESCE(MAX(position), -1) + 1, ?, ?, ?, 1, 1 FROM line_items "
+            "WHERE receipt_id = ?",
+            (receipt_id, name, patch.price, store_type, receipt_id),
+        )
 
     def delete_receipt(self, receipt_id: int) -> str | None:
         with self._connect() as conn:
@@ -2186,19 +2629,25 @@ class ReceiptRepository:
             return self._build_receipt_out(conn, updated)
 
     def flag_missing_image(
-        self, receipt_id: int, missing: bool = True
+        self,
+        receipt_id: int,
+        missing: bool = True,
+        *,
+        expected_attempt: str | None = None,
     ) -> ReceiptOut | None:
         now = _utc_now()
+        where = "id = ?"
+        params: tuple[Any, ...] = (int(missing), now, receipt_id)
+        if expected_attempt is not None:
+            where += " AND " + _OWNS_ENRICHMENT_ATTEMPT_SQL
+            params = (*params, expected_attempt)
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
-            ).fetchone()
-            if row is None:
-                return None
-            conn.execute(
-                "UPDATE receipts SET missing_image = ?, updated_at = ? WHERE id = ?",
-                (1 if missing else 0, now, receipt_id),
+            cur = conn.execute(
+                f"UPDATE receipts SET missing_image = ?, updated_at = ? WHERE {where}",
+                params,
             )
+            if cur.rowcount == 0:
+                return None
             updated = conn.execute(
                 "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
             ).fetchone()
@@ -2458,6 +2907,367 @@ class ReceiptRepository:
                 (now, suggestion_id),
             )
             return cur.rowcount > 0
+
+    def enqueue_enrichment_job_on_conn(
+        self,
+        conn: sqlite3.Connection,
+        receipt_id: int,
+        image_sha256: str,
+        *,
+        trigger_reason: str,
+        providers: Sequence[str],
+        force: bool = False,
+        now_epoch: float | None = None,
+    ) -> bool:
+        current = conn.execute(
+            """
+            SELECT r.image_sha256, r.needs_review, r.missing_image, b.review_status,
+                   j.image_sha256 AS job_sha, j.status AS job_status
+            FROM receipts r
+            LEFT JOIN receipt_backlog b ON b.receipt_id = r.id
+            LEFT JOIN enrichment_jobs j ON j.receipt_id = r.id
+            WHERE r.id = ?
+            """,
+            (receipt_id,),
+        ).fetchone()
+        if current is None or current["image_sha256"] != image_sha256:
+            return False
+        if force and (
+            not current["needs_review"]
+            or current["missing_image"]
+            or current["review_status"] != "pending"
+        ):
+            return False
+        if current["job_sha"] == image_sha256 and (
+            not force or current["job_status"] in ("queued", "running")
+        ):
+            return False
+
+        now_iso = _utc_now()
+        run_at = time.time() if now_epoch is None else now_epoch
+        providers_json = json.dumps(list(providers))
+        conn.execute(
+            """
+            INSERT INTO enrichment_jobs (
+                receipt_id, image_sha256, status, trigger_reason, providers_json,
+                provider_index, attempts, force, next_run_at, lease_expires_at,
+                winning_provider, decision_reason, last_error, created_at, updated_at
+            ) VALUES (?, ?, 'queued', ?, ?, 0, 0, ?, ?, 0.0, NULL, NULL, NULL, ?, ?)
+            ON CONFLICT(receipt_id) DO UPDATE SET
+                image_sha256 = excluded.image_sha256,
+                status = 'queued',
+                trigger_reason = excluded.trigger_reason,
+                providers_json = excluded.providers_json,
+                provider_index = 0,
+                attempts = 0,
+                force = excluded.force,
+                next_run_at = excluded.next_run_at,
+                lease_expires_at = 0.0,
+                attempt_token = NULL,
+                winning_provider = NULL,
+                decision_reason = NULL,
+                last_error = NULL,
+                updated_at = excluded.updated_at
+            """,
+            (
+                receipt_id,
+                image_sha256,
+                trigger_reason,
+                providers_json,
+                1 if force else 0,
+                run_at,
+                now_iso,
+                now_iso,
+            ),
+        )
+        return True
+
+    def enqueue_enrichment_job(
+        self,
+        receipt_id: int,
+        image_sha256: str,
+        *,
+        trigger_reason: str,
+        providers: Sequence[str],
+        force: bool = False,
+        now_epoch: float | None = None,
+    ) -> bool:
+        with self._write_transaction() as conn:
+            return self.enqueue_enrichment_job_on_conn(
+                conn,
+                receipt_id,
+                image_sha256,
+                trigger_reason=trigger_reason,
+                providers=providers,
+                force=force,
+                now_epoch=now_epoch,
+            )
+
+    def reset_interrupted_enrichment_jobs(self) -> int:
+        now_iso = _utc_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE enrichment_jobs
+                SET status = 'queued', lease_expires_at = 0.0, attempt_token = NULL,
+                    updated_at = ?
+                WHERE status = 'running'
+                """,
+                (now_iso,),
+            )
+            return cur.rowcount
+
+    def claim_due_enrichment_job(
+        self, now_epoch: float, lease_s: float
+    ) -> EnrichmentJobState | None:
+        now_iso = _utc_now()
+        with self._write_transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM enrichment_jobs
+                WHERE (status = 'queued' AND next_run_at <= ?)
+                   OR (
+                       status = 'running'
+                       AND lease_expires_at > 0
+                       AND lease_expires_at <= ?
+                   )
+                ORDER BY next_run_at ASC, receipt_id ASC
+                LIMIT 1
+                """,
+                (now_epoch, now_epoch),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["status"] == "running":
+                cur = conn.execute(
+                    """
+                    UPDATE enrichment_jobs
+                    SET status = 'running', lease_expires_at = ?, updated_at = ?,
+                        attempt_token = lower(hex(randomblob(16)))
+                    WHERE receipt_id = ?
+                      AND image_sha256 = ?
+                      AND status = 'running'
+                      AND lease_expires_at = ?
+                    """,
+                    (
+                        now_epoch + lease_s,
+                        now_iso,
+                        row["receipt_id"],
+                        row["image_sha256"],
+                        row["lease_expires_at"],
+                    ),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE enrichment_jobs
+                    SET status = 'running', lease_expires_at = ?, updated_at = ?,
+                        attempt_token = lower(hex(randomblob(16)))
+                    WHERE receipt_id = ? AND image_sha256 = ? AND status = ?
+                    """,
+                    (
+                        now_epoch + lease_s,
+                        now_iso,
+                        row["receipt_id"],
+                        row["image_sha256"],
+                        row["status"],
+                    ),
+                )
+            if cur.rowcount == 0:
+                return None
+            updated = conn.execute(
+                "SELECT * FROM enrichment_jobs WHERE receipt_id = ?",
+                (row["receipt_id"],),
+            ).fetchone()
+            return _row_to_enrichment_job_state(updated) if updated else None
+
+    def enter_enrichment_attempt(
+        self,
+        receipt_id: int,
+        *,
+        expected_sha256: str,
+        lease_s: float,
+    ) -> EnrichmentJobState | None:
+        now_epoch = time.time()
+        now_iso = _utc_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE enrichment_jobs
+                SET status = 'running', lease_expires_at = ?, updated_at = ?,
+                    attempt_token = lower(hex(randomblob(16)))
+                WHERE receipt_id = ?
+                  AND image_sha256 = ?
+                  AND status IN ('queued', 'running')
+                """,
+                (now_epoch + lease_s, now_iso, receipt_id, expected_sha256),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT * FROM enrichment_jobs WHERE receipt_id = ?",
+                (receipt_id,),
+            ).fetchone()
+            return _row_to_enrichment_job_state(row) if row else None
+
+    def next_enrichment_due_epoch(self) -> float | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT MIN(
+                    CASE WHEN status = 'queued' THEN next_run_at ELSE lease_expires_at END
+                ) AS next_due
+                FROM enrichment_jobs
+                WHERE status = 'queued'
+                   OR (status = 'running' AND lease_expires_at > 0)
+                """
+            ).fetchone()
+            if row is None or row["next_due"] is None:
+                return None
+            return float(row["next_due"])
+
+    def update_enrichment_provider_index(
+        self, job: EnrichmentJobState, provider_index: int
+    ) -> bool:
+        now_iso = _utc_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE enrichment_jobs
+                SET provider_index = ?, updated_at = ?
+                WHERE receipt_id = ? AND image_sha256 = ?
+                  AND status = 'running' AND attempt_token = ?
+                """,
+                (
+                    provider_index,
+                    now_iso,
+                    job.receipt_id,
+                    job.image_sha256,
+                    job.attempt_token,
+                ),
+            )
+            return cur.rowcount > 0
+
+    def reschedule_enrichment_job(
+        self,
+        job: EnrichmentJobState,
+        *,
+        provider_index: int,
+        attempts: int,
+        next_run_at: float,
+        last_error: str,
+        winning_provider: str | None = None,
+    ) -> bool:
+        now_iso = _utc_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE enrichment_jobs
+                SET status = 'queued',
+                    provider_index = ?,
+                    attempts = ?,
+                    next_run_at = ?,
+                    lease_expires_at = 0.0,
+                    attempt_token = NULL,
+                    winning_provider = COALESCE(?, winning_provider),
+                    last_error = ?,
+                    updated_at = ?
+                WHERE receipt_id = ? AND image_sha256 = ?
+                  AND status = 'running' AND attempt_token = ?
+                """,
+                (
+                    provider_index,
+                    attempts,
+                    next_run_at,
+                    winning_provider,
+                    last_error,
+                    now_iso,
+                    job.receipt_id,
+                    job.image_sha256,
+                    job.attempt_token,
+                ),
+            )
+            return cur.rowcount > 0
+
+    def finish_enrichment_job(
+        self,
+        receipt_id: int,
+        expected_sha256: str,
+        *,
+        status: Literal["succeeded", "kept_local", "exhausted"],
+        winning_provider: str | None = None,
+        decision_reason: str | None = None,
+        last_error: str | None = None,
+        attempts: int | None = None,
+        expected_attempt: str | None = None,
+    ) -> bool:
+        now_iso = _utc_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE enrichment_jobs
+                SET status = ?,
+                    lease_expires_at = 0.0,
+                    attempt_token = NULL,
+                    winning_provider = COALESCE(?, winning_provider),
+                    decision_reason = ?,
+                    last_error = ?,
+                    attempts = COALESCE(?, attempts),
+                    updated_at = ?
+                WHERE receipt_id = ? AND image_sha256 = ?
+                  AND (? IS NULL OR (status = 'running' AND attempt_token = ?))
+                """,
+                (
+                    status,
+                    winning_provider,
+                    decision_reason,
+                    last_error,
+                    attempts,
+                    now_iso,
+                    receipt_id,
+                    expected_sha256,
+                    expected_attempt,
+                    expected_attempt,
+                ),
+            )
+            return cur.rowcount > 0
+
+    def list_recoverable_enrichment_jobs(self) -> list[tuple[int, str, float]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT receipt_id, image_sha256, next_run_at
+                FROM enrichment_jobs
+                WHERE status IN ('queued', 'running')
+                ORDER BY next_run_at ASC, receipt_id ASC
+                """
+            ).fetchall()
+            return [
+                (
+                    int(r["receipt_id"]),
+                    str(r["image_sha256"]),
+                    float(r["next_run_at"]),
+                )
+                for r in rows
+            ]
+
+
+def _row_to_enrichment_job_state(row: Mapping[str, Any]) -> EnrichmentJobState:
+    return EnrichmentJobState(
+        receipt_id=int(row["receipt_id"]),
+        image_sha256=str(row["image_sha256"]),
+        status=str(row["status"]),
+        trigger_reason=str(row["trigger_reason"]),
+        providers=tuple(json.loads(row["providers_json"] or "[]")),
+        provider_index=int(row["provider_index"] or 0),
+        attempts=int(row["attempts"] or 0),
+        force=bool(row["force"]),
+        next_run_at=float(row["next_run_at"] or 0.0),
+        attempt_token=str(row["attempt_token"]),
+        winning_provider=row["winning_provider"],
+        decision_reason=row["decision_reason"],
+        last_error=row["last_error"],
+    )
 
 
 def _row_to_batch_item(row: Mapping[str, Any]) -> BatchItemOut:

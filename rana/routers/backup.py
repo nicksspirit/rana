@@ -12,7 +12,8 @@ from rana.backup import (
     restore_paired_backup,
 )
 from rana.config import Settings
-from rana.deps import get_file_store, get_repo, get_settings
+from rana.deps import get_enrichment_worker, get_file_store, get_repo, get_settings
+from rana.enrichment import EnrichmentWorker
 from rana.filestore import FileStore
 from rana.storage import ReceiptRepository
 
@@ -62,6 +63,7 @@ async def restore_backup(
     settings: Settings = Depends(get_settings),
     file_store: FileStore = Depends(get_file_store),
     repo: ReceiptRepository = Depends(get_repo),
+    enrichment_worker: EnrichmentWorker = Depends(get_enrichment_worker),
 ) -> dict[str, object]:
     zip_bytes = await file.read(_MAX_BACKUP_BYTES + 1)
     if len(zip_bytes) > _MAX_BACKUP_BYTES:
@@ -84,6 +86,8 @@ async def restore_backup(
             status_code=409,
             detail=f"Database is locked or busy; retry restore: {exc}",
         ) from exc
+
+    await run_in_threadpool(enrichment_worker.on_database_restored)
 
     return {
         "restored_receipts": res.restored_receipts,
