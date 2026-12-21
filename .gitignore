@@ -13,3 +13,10 @@ data/sample_receipts/*.jpeg
 data/ocr_eval_cache/
 # Sample receipt archive (personal data); the notebook extracts it locally.
 data/*.zip
+# Rana runtime data & tests
+data/receipt_images/
+data/*.db
+data/*.db-*
+.pytest_cache/
+.local/
+*.egg-info/
