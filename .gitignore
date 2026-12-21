@@ -19,3 +19,4 @@ data/*.db
 data/*.db-*
 .pytest_cache/
 .local/
+*.egg-info/
