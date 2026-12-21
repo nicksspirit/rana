@@ -214,7 +214,7 @@ def test_mid_batch_crash_resume_is_idempotent(tmp_path: Path) -> None:
     app = create_app(settings=settings, registry=registry)
 
     # Act: startup lifespan automatically resets 'processing' -> 'pending' and resumes!
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         done = _wait_for_batch(client, batch.id)
         receipts = client.get("/api/receipts").json()["receipts"]
 
