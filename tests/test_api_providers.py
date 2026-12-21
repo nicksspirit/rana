@@ -228,3 +228,27 @@ def test_pydantic_ai_agent_retries_invalid_output_and_supports_test_model() -> N
     test_agent = build_receipt_agent(TestModel())
     test_res = test_agent.run_sync("Extract receipt")
     assert isinstance(test_res.output, ReceiptExtraction)
+
+
+def test_reprocess_without_items_keeps_previous_items(app_factory) -> None:
+    # Arrange
+    local_stub = StubProvider(name="ocria-nano", kind="local")
+    empty = StubProvider(
+        name="mistral-ocr",
+        kind="cloud",
+        result=ReceiptExtraction(merchant="Shop", total=4.88, raw_text="Shop"),
+    )
+    client, _, _ = app_factory(providers={"ocria-nano": local_stub, "mistral-ocr": empty})
+    raw_bytes = make_readable_image(fmt="PNG", seed=43)
+    before = client.post(
+        "/api/receipts", files={"file": ("r.png", raw_bytes, "image/png")}
+    ).json()
+
+    # Act
+    res = client.post(f"/api/receipts/{before['id']}/reprocess?provider=mistral-ocr")
+
+    # Assert
+    body = res.json()
+    assert len(body["line_items"]) == len(before["line_items"]) > 0
+    assert body["provider"] == "ocria-nano"
+    assert body["fallback_from"] == "mistral-ocr"

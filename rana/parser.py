@@ -282,6 +282,28 @@ _COSTCO_MARKERS_RE = re.compile(
 _QTY_UNIT_RE = re.compile(
     r"^\s*(\d+(?:\.\d+)?)\s*(lb|oz|kg|g|ct|pk|ea)?\b\s*(?:@|x)?\s*", re.IGNORECASE
 )
+_SPACED_DECIMAL_RE = re.compile(r"(?<!\d\.\s)(?<=\d)\.\s+(?=\d{2}\b(?!\s*\.\s*\d))")
+_SUMMARY_DISCOUNT_NORMS = frozenset(
+    {
+        "discount",
+        "discounts",
+        "coupon",
+        "coupons",
+        "total discount",
+        "total discounts",
+        "total savings",
+        "member savings",
+        "store discount",
+    }
+)
+_EXPLICIT_QTY_PREFIX_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(?:(lb|oz|kg|g|ct|pk|ea)\s*(?:@|x|\*)?|(?:@|x|\*))\s*$",
+    re.IGNORECASE,
+)
+_STANDALONE_PRICE_PREFIX_RE = re.compile(
+    r"^\s*\d+(?:\.\d+)?\s*(?:lb|oz|kg|g|ct|pk|ea)?\s*(?:@|x|\*)?\s*$",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -506,6 +528,7 @@ def classify_priced_line(
     raw_line: str = "",
     *,
     after_subtotal: bool = False,
+    value: float | None = None,
     dist_fn: DistanceFn = osa_distance,
 ) -> LineCategory:
     tokens, norm, compact = _normalize_label(label)
@@ -521,13 +544,21 @@ def classify_priced_line(
         return "fallback_total"
     if _is_tender(tokens, dist_fn):
         return "tender"
+    if norm in _SUMMARY_DISCOUNT_NORMS and (value is None or value >= 0):
+        return "skip"
     if _is_skip(tokens, norm, label, raw_line, dist_fn):
         return "skip"
     return "item"
 
 
+def _normalize_spaced_decimals(line: str) -> str:
+    if re.search(r"\b\d{1,2}\.\s+\d{1,2}\.\s+\d{2,4}\b", line):
+        return line
+    return _SPACED_DECIMAL_RE.sub(".", line)
+
+
 def _parse_amount(raw: str) -> float:
-    cleaned = raw.replace("$", "").strip()
+    cleaned = re.sub(r"(?<=\d)\.\s+(?=\d{2}\b)", ".", raw.replace("$", "").strip())
     if "," in cleaned and "." in cleaned:
         cleaned = cleaned.replace(",", "")
     else:
@@ -718,9 +749,90 @@ def _parse_item_line(
     )
 
 
+def _is_pending_item_candidate(
+    raw_line: str,
+    *,
+    merchant: str | None,
+    address: str | None,
+    after_subtotal: bool,
+    has_total: bool,
+) -> bool:
+    if after_subtotal or has_total:
+        return False
+    if not re.search(r"[A-Za-z]{2}", raw_line):
+        return False
+    if classify_priced_line(raw_line, raw_line, after_subtotal=after_subtotal) != "item":
+        return False
+    cleaned = raw_line.strip(" *#-=_.")
+    if merchant and cleaned.casefold() == merchant.casefold():
+        return False
+    if address and raw_line.strip() in address:
+        return False
+    if (
+        _STREET_SUFFIX_RE.search(raw_line)
+        or _is_city_state_line(raw_line)
+        or _DATE_RE.search(raw_line)
+    ):
+        return False
+    if re.match(
+        r"^(?:store|reg|tel|main|rx|ph|phone|fax|date|time|owner|operator|server|check|order|www|http|thank(?:s|\s+you)|welcome)\b",
+        cleaned,
+        re.IGNORECASE,
+    ):
+        return False
+    if re.search(r"\b\d{3}[\s\-.)]+\d{3}[\s\-]+\d{4}\b", raw_line):
+        return False
+    if re.search(
+        r"\b(?:trans|trx|order|receipt|inv|invoice|auth|ref|term|lane|cashier)\b",
+        cleaned,
+        re.IGNORECASE,
+    ):
+        return False
+    return True
+
+
+def _is_standalone_price_prefix(label: str) -> bool:
+    return not label.strip() or bool(_STANDALONE_PRICE_PREFIX_RE.fullmatch(label))
+
+
+def _pair_split_item(
+    pending_line: str,
+    prefix_label: str,
+    value: float,
+    raw_line: str,
+    chunk_index: int,
+) -> LineItem | None:
+    item = _parse_item_line(
+        pending_line, value, f"{pending_line} {raw_line}", chunk_index
+    )
+    if item is None:
+        return None
+    if item.quantity is None:
+        qm = _EXPLICIT_QTY_PREFIX_RE.match(prefix_label)
+        if qm:
+            return item.model_copy(
+                update={
+                    "quantity": float(qm.group(1)),
+                    "unit": qm.group(2).lower() if qm.group(2) else None,
+                }
+            )
+    return item
+
+
+def _flatten_table_row(line: str) -> str:
+    """Turn a markdown table row (as Mistral OCR returns) into a plain receipt line."""
+    if not line.startswith("|"):
+        return line
+    cells = [cell.strip() for cell in line.strip("|").split("|")]
+    if all(not cell.strip("-: ") for cell in cells):
+        return ""
+    return " ".join(cell for cell in cells if cell)
+
+
 def parse_receipt_text(text: str, *, chunk_index: int = 0) -> ReceiptExtraction:
     """Deterministic offline parser for receipt OCR text."""
-    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    flat = (_flatten_table_row(ln.strip()) for ln in (text or "").splitlines())
+    lines = [ln for ln in flat if ln]
     merchant = _extract_merchant(lines)
     address = _extract_address(lines)
     receipt_date = _extract_date(lines)
@@ -734,28 +846,54 @@ def parse_receipt_text(text: str, *, chunk_index: int = 0) -> ReceiptExtraction:
     total: float | None = None
     fallback_total: float | None = None
     tender_total: float | None = None
+    pending_item_line: str | None = None
 
     for raw_line in lines:
-        inline_m = _INLINE_SUBTOTAL_TAX_RE.search(raw_line)
+        price_line = _normalize_spaced_decimals(raw_line)
+        inline_m = _INLINE_SUBTOTAL_TAX_RE.search(price_line)
         if inline_m:
             if subtotal is None:
                 subtotal = _parse_amount(inline_m.group(1))
             if tax is None:
                 tax = _parse_amount(inline_m.group(2))
+            pending_item_line = None
             continue
 
-        two_m = _TWO_PRICES_RE.search(raw_line)
+        two_m = _TWO_PRICES_RE.search(price_line)
         if two_m:
             value = _parse_amount(two_m.group(2))
-            label = raw_line[: two_m.start()].strip()
+            label = price_line[: two_m.start()].strip()
         else:
-            price_m = _PRICE_AT_END_RE.search(raw_line)
+            price_m = _PRICE_AT_END_RE.search(price_line)
             if not price_m:
+                pending_item_line = (
+                    raw_line
+                    if _is_pending_item_candidate(
+                        raw_line,
+                        merchant=merchant,
+                        address=address,
+                        after_subtotal=subtotal is not None,
+                        has_total=(total is not None or fallback_total is not None),
+                    )
+                    else None
+                )
                 continue
             value = _parse_amount(price_m.group(1))
-            label = raw_line[: price_m.start()].strip()
+            label = price_line[: price_m.start()].strip()
 
-        kind = classify_priced_line(label, raw_line, after_subtotal=subtotal is not None)
+        if pending_item_line is not None and _is_standalone_price_prefix(label):
+            paired = _pair_split_item(
+                pending_item_line, label, value, raw_line, chunk_index
+            )
+            pending_item_line = None
+            if paired is not None:
+                items.append(paired)
+            continue
+        pending_item_line = None
+
+        kind = classify_priced_line(
+            label, raw_line, after_subtotal=subtotal is not None, value=value
+        )
         match kind:
             case "subtotal":
                 subtotal = value

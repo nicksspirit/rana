@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from PIL import Image
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai import Agent, BinaryContent, ModelRetry, PromptedOutput, UsageLimits
 
 from rana.config import LOCAL_PROVIDER_NAME, Settings
@@ -85,11 +86,18 @@ def plan_provider_route(
     return ProviderRoutePlan(provider_name=target)
 
 
+_NESTED_ITEM_RULE = (
+    "If an item is followed by discount lines and a 'Final Price', return one item "
+    "whose price is the Final Price, with list_price the price before discounts and "
+    "discount the discounts added up; never return 'Final Price' as its own item."
+)
+
 _VISION_PROMPT = (
     "Extract this receipt image into the ReceiptExtraction JSON schema. "
     "Keep line item names verbatim (shorthand is fine), parse numeric amounts, "
+    "give each item price as the amount for the whole line, not the unit price, "
     "never invent missing items or totals, and do not include phone numbers or "
-    "loyalty numbers."
+    "loyalty numbers. " + _NESTED_ITEM_RULE
 )
 
 
@@ -108,16 +116,81 @@ def _parse_json_reply(text: str) -> dict[str, Any]:
     return parsed
 
 
-def _strict_schema_for_mistral() -> dict[str, Any]:
-    schema = ReceiptExtraction.model_json_schema()
-    props = {k: v for k, v in schema.get("properties", {}).items() if k != "raw_text"}
-    required = [k for k in props if k in schema.get("required", [])]
-    out = dict(schema)
-    out["properties"] = props
-    if required:
-        out["required"] = required
-    out["additionalProperties"] = False
-    return out
+class _MistralLineItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    price: float | None = Field(
+        description=(
+            "Amount for the whole line (quantity times unit price); the Final Price "
+            "when the item has discounts"
+        )
+    )
+    quantity: float | None
+    unit: str | None
+    list_price: float | None = Field(
+        description="Price before discounts, only when a Final Price is printed"
+    )
+    discount: float | None = Field(
+        description="Sum of the discounts printed for this item, if any"
+    )
+
+
+class _MistralReceipt(BaseModel):
+    """Annotation format for Mistral OCR: no defaults, so every key is required."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    merchant: str | None
+    address: str | None
+    receipt_date: str | None
+    subtotal: float | None
+    tax: float | None
+    fees: float | None
+    total: float | None
+    card_last4: str | None
+    line_items: list[_MistralLineItem]
+
+
+def _priced_count(extraction: ReceiptExtraction) -> int:
+    return sum(1 for item in extraction.line_items if item.price is not None)
+
+
+def _use_line_totals(extraction: ReceiptExtraction) -> ReceiptExtraction:
+    """Multiply unit prices out, but only when that is what makes the receipt add up."""
+    as_read = sum(it.price or 0 for it in extraction.line_items)
+    multiplied = [
+        it.model_copy(update={"price": round(it.price * it.quantity, 2)})
+        if it.price is not None and it.quantity and it.quantity > 1
+        else it
+        for it in extraction.line_items
+    ]
+    extended = sum(it.price or 0 for it in multiplied)
+    targets = [t for t in (extraction.subtotal, extraction.total) if t is not None]
+    if any(abs(extended - t) <= 0.05 for t in targets) and not any(
+        abs(as_read - t) <= 0.05 for t in targets
+    ):
+        return extraction.model_copy(update={"line_items": multiplied})
+    return extraction
+
+
+def _merge_mistral_reply(annotation: str | None, markdown: str) -> ReceiptExtraction:
+    """Use the annotation, backed by the parsed markdown when it lost line items."""
+    parsed = parse_receipt_text(markdown)
+    if not annotation:
+        if not _priced_count(parsed):
+            raise ProviderError("Mistral OCR returned empty document_annotation.")
+        return parsed
+    data = normalize_extraction_dict(_parse_json_reply(annotation))
+    data["raw_text"] = data.get("raw_text") or markdown
+    extraction = ReceiptExtraction.model_validate(data)
+    if _priced_count(parsed) <= _priced_count(extraction):
+        return _use_line_totals(extraction)
+    updates: dict[str, Any] = {"line_items": parsed.line_items}
+    for key in ("merchant", "address", "receipt_date", "subtotal", "tax", "total"):
+        if getattr(extraction, key) is None:
+            updates[key] = getattr(parsed, key)
+    return extraction.model_copy(update=updates)
 
 
 class OcriaNanoProvider:
@@ -257,7 +330,7 @@ def build_receipt_agent(
             "subtotal, tax, fees, total, card_last4, line_items, and raw_text "
             "accurately. "
             "Never invent items or totals. Omit phone numbers and loyalty/rewards "
-            "numbers."
+            "numbers. " + _NESTED_ITEM_RULE
         ),
     )
 
@@ -395,7 +468,7 @@ class MistralOcrProvider:
                     "type": "json_schema",
                     "json_schema": {
                         "name": "receipt",
-                        "schema": _strict_schema_for_mistral(),
+                        "schema": _MistralReceipt.model_json_schema(),
                         "strict": True,
                     },
                 },
@@ -404,12 +477,7 @@ class MistralOcrProvider:
         raw_text = "\n\n".join(
             getattr(p, "markdown", "") or "" for p in (response.pages or [])
         )
-        if not response.document_annotation:
-            raise ProviderError("Mistral OCR returned empty document_annotation.")
-        raw_data = _parse_json_reply(response.document_annotation)
-        if not raw_data.get("raw_text"):
-            raw_data["raw_text"] = raw_text
-        return ReceiptExtraction.model_validate(normalize_extraction_dict(raw_data))
+        return _merge_mistral_reply(response.document_annotation, raw_text)
 
 
 class ProviderRegistry:
@@ -532,3 +600,21 @@ class ProviderRegistry:
             fallback_from=plan.fallback_from,
             enrichment_error=plan.enrichment_error,
         )
+
+    def extract_direct(
+        self,
+        provider_name: str,
+        image_bytes: bytes,
+        mime_type: str,
+        *,
+        timeout_s: float | None = None,
+    ) -> ReceiptExtraction:
+        """Execute a single provider directly without falling back to local OCR."""
+        prov = self.providers.get(provider_name)
+        if prov is None:
+            raise ProviderError(f"Unknown provider {provider_name!r}")
+        configured, detail = prov.status()
+        if not configured:
+            raise ProviderError(f"{provider_name} not configured: {detail}")
+        eff_timeout = timeout_s if timeout_s is not None else self.default_timeout_s
+        return self._run_with_timeout(prov, image_bytes, mime_type, eff_timeout)
