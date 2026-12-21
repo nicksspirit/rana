@@ -11,11 +11,21 @@ import {
   escapeHtml,
   formatBytes,
   formatMoney,
+  formatReceiptTotal,
+  addressApprovalAction,
+  describeNestedItem,
+  describeBacklogEntry,
+  getEnrichmentBadge,
+  hasActiveEnrichment,
   inferMimeType,
+  isEnrichmentActive,
   isLikelySupportedImage,
   isSupportedReceiptFile,
+  renderEnrichmentBadgeHtml,
   statusLabel,
   summarizeQueueCounts,
+  splitBacklogItems,
+  backlogEnrichmentSummary,
 } from "../rana/static/app.js";
 
 class MemoryQueueStore {
@@ -527,4 +537,115 @@ test("app.js pure helpers handle edge cases and canonical status tables", () => 
   assert.equal(inferMimeType({ type: "", name: "photo.jpeg" }), "image/jpeg");
   assert.equal(inferMimeType({ type: "", name: "unknown.bin" }), "application/octet-stream");
   assert.equal(inferMimeType({ type: "image/png", name: "x.jpg" }), "image/png");
+});
+
+test("enrichment badge helpers render safely and detect active polling states", () => {
+  assert.deepEqual(getEnrichmentBadge({ provider: "ocria-nano" }), {
+    status: "local_ok",
+    label: "ocria-nano",
+  });
+  assert.deepEqual(getEnrichmentBadge({}), {
+    status: "local_ok",
+    label: "Local OK",
+  });
+  assert.deepEqual(
+    getEnrichmentBadge({ enrichment_status: "enriching", enrichment_label: "Enriching" }),
+    { status: "enriching", label: "Enriching" }
+  );
+
+  assert.equal(isEnrichmentActive({ enrichment_status: "queued" }), true);
+  assert.equal(isEnrichmentActive({ enrichment_status: "enriching" }), true);
+  assert.equal(isEnrichmentActive({ enrichment_status: "enriched" }), false);
+  assert.equal(isEnrichmentActive({ enrichment_status: "deferred_offline" }), true);
+  assert.equal(isEnrichmentActive({}), false);
+
+  assert.equal(
+    hasActiveEnrichment([{ enrichment_status: "local_ok" }, { enrichment_status: "queued" }]),
+    true
+  );
+  assert.equal(
+    hasActiveEnrichment([{ enrichment_status: "enriched" }, { enrichment_status: "kept_local" }]),
+    false
+  );
+  assert.equal(hasActiveEnrichment([]), false);
+
+  const badgeHtml = renderEnrichmentBadgeHtml({
+    enrichment_status: "queued<script>",
+    enrichment_label: "Queued & Waiting",
+  });
+  assert.equal(
+    badgeHtml,
+    `<span class="tag tag-enrich-queued&lt;script&gt;">Queued &amp; Waiting</span>`
+  );
+});
+
+test("batch import file picker accepts multiple receipts", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const html = await readFile(new URL("../rana/static/index.html", import.meta.url), "utf8");
+  const input = html.match(/<input id="batch-files-input"[^>]*>/)?.[0] ?? "";
+  assert.match(input, /\smultiple\s/);
+});
+
+test("backlog splits cloud-enriching items from manual review", () => {
+  const items = [
+    { id: 1, enrichment_status: "enriching" },
+    { id: 2, enrichment_status: "queued" },
+    { id: 3, enrichment_status: "deferred_offline" },
+    { id: 4, enrichment_status: "kept_local" },
+    { id: 5, enrichment_status: "queued", backlog_status: "rejected" },
+  ];
+  const { enriching, manual } = splitBacklogItems(items);
+  assert.deepEqual(enriching.map((r) => r.id), [1, 2]);
+  assert.deepEqual(manual.map((r) => r.id), [3, 4, 5]);
+  assert.equal(
+    backlogEnrichmentSummary(enriching, items),
+    "Cloud enrichment: 1 running, 1 queued · 1 offline (moved to manual review)"
+  );
+});
+
+test("formatReceiptTotal shows naira with a USD equivalent", () => {
+  assert.equal(formatReceiptTotal({ currency: "USD", total: 12.5 }), "$12.50");
+  assert.equal(
+    formatReceiptTotal({
+      currency: "NGN",
+      total: 88000,
+      total_display: "₦88,000.00",
+      total_usd_display: "$57.20",
+    }),
+    "₦88,000.00 (≈ $57.20)"
+  );
+  assert.equal(formatMoney(5000, "NGN"), "₦5,000.00");
+});
+
+test("addressApprovalAction offers approval only when the address is unusable", () => {
+  assert.equal(addressApprovalAction({ address: "ACCRA MALL", address_key: null }), "approve");
+  assert.equal(
+    addressApprovalAction({ address: "ACCRA MALL", address_key: "accra mall", address_approved: true }),
+    "revoke"
+  );
+  assert.equal(addressApprovalAction({ address: "12 Main St", address_key: "12 main st" }), null);
+  assert.equal(addressApprovalAction({ address: "  ", address_key: null }), null);
+  assert.equal(addressApprovalAction({}), null);
+});
+
+test("describeNestedItem explains the final price and flags mismatches", () => {
+  assert.equal(describeNestedItem({ price: 5 }), null);
+  assert.deepEqual(
+    describeNestedItem({ list_price: 36, discount: 3.61, price: 32.39 }),
+    { text: "List $36.00 − discounts $3.61", reconciled: true }
+  );
+  assert.deepEqual(
+    describeNestedItem({ list_price: 24, discount: 0, price: 21.6 }),
+    { text: "List $24.00", reconciled: false }
+  );
+});
+
+test("describeBacklogEntry shows review status and date added", () => {
+  assert.deepEqual(
+    describeBacklogEntry({ backlog_status: "pending", backlog_added_at: "2026-12-21T22:33:03.5+00:00" }),
+    { status: "pending", statusLabel: "Pending review", addedLabel: "Added 2026-12-21" }
+  );
+  assert.equal(describeBacklogEntry({ backlog_status: "rejected" }).statusLabel, "Rejected");
+  assert.equal(describeBacklogEntry({}).statusLabel, "Pending review");
+  assert.equal(describeBacklogEntry({}).addedLabel, null);
 });

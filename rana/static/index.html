@@ -128,25 +128,16 @@
       <summary class="batch-drawer-summary">
         <div class="batch-drawer-title">
           <h2 class="section-title">Batch import</h2>
-          <span id="batch-summary-meta" class="mono-meta">Folder queue</span>
+          <span id="batch-summary-meta" class="mono-meta">From this device</span>
         </div>
         <span class="batch-drawer-chevron" aria-hidden="true">▾</span>
       </summary>
       <div class="batch-drawer-body">
-        <form id="batch-form" class="batch-form">
-          <label class="sr-only" for="batch-folder-input">Local folder path</label>
-          <input
-            id="batch-folder-input"
-            class="text-control"
-            type="text"
-            placeholder="/path/to/receipts-folder"
-            autocomplete="off"
-          >
-          <button id="batch-start-btn" class="btn btn-primary btn-sm" type="submit">Start batch</button>
-          <button id="batch-refresh-btn" class="btn btn-secondary btn-sm" type="button">Refresh</button>
-        </form>
-        <div id="batch-list" class="batch-list"></div>
-        <p id="batch-empty" class="empty-inline">No batch jobs yet</p>
+        <div class="batch-files">
+          <button id="batch-choose-files-btn" class="btn btn-primary btn-sm" type="button">Choose files</button>
+          <span class="mono-meta">Select several receipts from this device. Progress shows in the Upload queue.</span>
+          <input id="batch-files-input" type="file" accept="image/jpeg,image/png,application/pdf,.pdf" multiple hidden>
+        </div>
       </div>
     </details>
 
