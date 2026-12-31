@@ -73,7 +73,7 @@ def test_dashboard_api_endpoints_filters_and_backlog_exclusion(app_factory) -> N
     assert summary["total_spend"] == pytest.approx(18.50, abs=0.01)
     assert summary["excluded_backlog_count"] == 1
     assert summary["store_counts"] == {"Safeway": 2, "Whole Foods": 1}
-    assert summary["most_expensive_store"] == "Whole Foods"
+    assert "most_expensive_store" not in summary
 
     # Date filter excludes 2026-03-01
     filtered_summary = client.get(
@@ -97,6 +97,7 @@ def test_dashboard_api_endpoints_filters_and_backlog_exclusion(app_factory) -> N
     preds = client.get("/api/dashboard/predictions").json()
     assert len(preds["variants"]) >= 1
     assert preds["variants"][0]["status"] == "ready"
+    assert preds["variants"][0]["variant_key"] == milk["variant_key"]
     assert preds["variants"][0]["predicted_price"] == pytest.approx(
         round(6.00 / 128.0, 4), abs=1e-4
     )
@@ -268,6 +269,10 @@ def test_dashboard_api_seam_m5_edge_cases(app_factory) -> None:
     assert parents["least_bought"][0]["parent_category"].lower() == "burger"
 
     preds = client.get("/api/dashboard/predictions").json()
+    assert client.get("/api/dashboard/variants?parent=not-milk").json()["total"] == len(variants)
+    stat_keys = {v["variant_key"] for v in variants}
+    prediction_keys = {v["variant_key"] for v in preds["variants"]}
+    assert prediction_keys <= stat_keys
     v_preds = {p["canonical_name"].lower(): p for p in preds["variants"]}
     p_preds = {p["parent_category"].lower(): p for p in preds["parents"]}
     assert not any("burger" in k for k in v_preds)

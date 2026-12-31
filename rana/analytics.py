@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 import statistics
 from collections.abc import Sequence
@@ -76,29 +77,44 @@ def convert_to_base_unit(
     quantity: float | None,
     unit: str | None,
 ) -> tuple[float, str] | None:
-    if quantity is None or quantity <= 0 or not unit:
+    if quantity is None or not math.isfinite(quantity) or quantity <= 0 or not unit:
         return None
     key = re.sub(r"\s+", " ", unit.strip().lower().replace(".", ""))
     spec = _UNIT_CONVERSIONS.get(key)
     if spec is None:
         return None
     factor, base_unit = spec
-    return round(float(quantity) * factor, 6), base_unit
+    converted = float(quantity) * factor
+    return (converted, base_unit) if math.isfinite(converted) and converted > 0 else None
+
+
+def variant_key(item: LineItem) -> str:
+    """Stable JSON-safe identity shared by variant statistics and predictions."""
+    canon = (item.canonical_name or item.name).strip().lower()
+    raw_size = extract_pack_size(item.name)
+    if not raw_size or raw_size[0] is None or not raw_size[1]:
+        raw_size = extract_pack_size(item.canonical_name or item.name)
+    normalized_size = (
+        convert_to_base_unit(*raw_size)
+        if raw_size[0] is not None and raw_size[1]
+        else None
+    )
+    size = f"{normalized_size[0]:g}:{normalized_size[1]}" if normalized_size else ""
+    return f"{item.variant_id or ''}|{canon}|{item.restaurant_scope_key or ''}|{size}"
 
 
 def _resolve_item_base_unit(item: LineItem) -> tuple[float, str] | None:
-    qty = item.quantity
-    unit = item.unit
-    if unit is None:
-        size_val, size_unit = extract_pack_size(item.canonical_name or item.name)
-        if size_val is not None and size_unit is not None:
-            qty = (qty * size_val) if qty is not None else size_val
-            unit = size_unit
-    elif qty is None:
-        qty = 1.0
-    if qty is None:
-        qty = 1.0
-    return convert_to_base_unit(qty, unit)
+    quantity = 1.0 if item.quantity is None else item.quantity
+    measurement = convert_to_base_unit(quantity, item.unit)
+    package_units = {"ea", "each", "pk", "pack"}
+    if item.unit and item.unit.strip().lower() not in package_units:
+        return measurement
+    size = extract_pack_size(item.name)
+    if size[0] is None or not size[1]:
+        size = extract_pack_size(item.canonical_name or item.name)
+    if size[0] is None or not size[1]:
+        return measurement
+    return convert_to_base_unit(quantity * size[0], size[1])
 
 
 def _is_dashboard_included(receipt: ReceiptOut) -> bool:
@@ -223,7 +239,6 @@ def compute_dashboard_summary(
     average_receipt = round(sum(totals) / len(totals), 2) if totals else 0.0
 
     store_counts: dict[str, int] = {}
-    store_totals: dict[str, list[float]] = {}
     chain_labels: dict[str, str] = {}
     partial_count = 0
     for r in included:
@@ -233,16 +248,6 @@ def compute_dashboard_summary(
         chain_key = chain.lower()
         chain_labels.setdefault(chain_key, chain)
         store_counts[chain_key] = store_counts.get(chain_key, 0) + 1
-        if r.total is not None:
-            store_totals.setdefault(chain_key, []).append(float(r.total))
-
-    most_expensive_store: str | None = None
-    if store_totals:
-        top_key = max(
-            store_totals.items(),
-            key=lambda kv: (sum(kv[1]) / len(kv[1]), chain_labels[kv[0]]),
-        )[0]
-        most_expensive_store = chain_labels[top_key]
 
     return {
         "total_spend": total_spend,
@@ -251,7 +256,6 @@ def compute_dashboard_summary(
         "store_counts": dict(
             sorted((chain_labels[k], v) for k, v in store_counts.items())
         ),
-        "most_expensive_store": most_expensive_store,
         "excluded_backlog_count": excluded_backlog_count,
         "partial_count": partial_count,
     }
@@ -263,27 +267,23 @@ def compute_variant_stats(
     q: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
-    parent: str | None = None,
 ) -> list[dict[str, Any]]:
     pairs = _iter_matching_items(receipts, q=q, date_from=date_from, date_to=date_to)
-    parent_clean = parent.strip().lower() if parent and parent.strip() else None
 
     grouped: dict[
-        tuple[int | None, str, str | None], list[tuple[ReceiptOut, LineItem]]
+        tuple[int | None, str, str | None, str], list[tuple[ReceiptOut, LineItem]]
     ] = {}
     for r, it in pairs:
-        if parent_clean and (it.parent_category or "").strip().lower() != parent_clean:
-            continue
-        if it.price is None or float(it.price) <= 0:
+        if it.price is None or float(it.price) < 0:
             continue
         canon = it.canonical_name or it.name
         if not canon:
             continue
-        key = (it.variant_id, canon.lower(), it.restaurant_scope_key)
+        key = (it.variant_id, canon.lower(), it.restaurant_scope_key, variant_key(it))
         grouped.setdefault(key, []).append((r, it))
 
     results: list[dict[str, Any]] = []
-    for (_, _, _), entries in grouped.items():
+    for (_, _, _, identity), entries in grouped.items():
         entries_sorted = sorted(
             entries,
             key=lambda pair: (
@@ -293,10 +293,13 @@ def compute_variant_stats(
             ),
         )
         sample_item = entries_sorted[-1][1]
+        size_value, size_unit = extract_pack_size(sample_item.name)
+        if size_value is None:
+            size_value, size_unit = extract_pack_size(sample_item.canonical_name or "")
         prices = [
             float(it.price)
             for _, it in entries_sorted
-            if it.price is not None and float(it.price) > 0
+            if it.price is not None and float(it.price) >= 0
         ]
         if not prices:
             continue
@@ -326,9 +329,8 @@ def compute_variant_stats(
             if conv is not None:
                 u_price = p / conv[0]
                 unit_prices.append(u_price)
-                store_prices.setdefault(chain_key, []).append(
-                    u_price if consistent_unit else p
-                )
+                if consistent_unit:
+                    store_prices.setdefault(chain_key, []).append(u_price)
             else:
                 store_prices.setdefault(chain_key, []).append(p)
             history.append(
@@ -340,7 +342,7 @@ def compute_variant_stats(
                 }
             )
 
-        stores = sorted(chain_labels[k] for k in store_prices.keys())
+        stores = sorted(chain_labels.values())
         most_expensive_store = (
             chain_labels[
                 max(
@@ -348,7 +350,7 @@ def compute_variant_stats(
                     key=lambda kv: (sum(kv[1]) / len(kv[1]), chain_labels[kv[0]]),
                 )[0]
             ]
-            if store_prices
+            if store_prices and consistent_unit
             else None
         )
         median_per_unit = (
@@ -359,7 +361,10 @@ def compute_variant_stats(
         results.append(
             {
                 "variant_id": sample_item.variant_id,
+                "variant_key": identity,
                 "canonical_name": sample_item.canonical_name or sample_item.name,
+                "size_value": size_value,
+                "size_unit": size_unit,
                 "item_type": sample_item.item_type,
                 "parent_category": sample_item.parent_category,
                 "subcategory": sample_item.subcategory,
@@ -406,11 +411,11 @@ def compute_parent_analytics(
     ):
         parent = parent_labels[p_key]
         # Parent spend strictly excludes receipt tax & fees: sum line-item prices only.
-        # Negative discount lines reduce net spend, but only positive lines are purchases.
+        # Negative discount lines reduce net spend but are not purchases.
         line_prices = [float(it.price) for _, it in entries if it.price is not None]
         total_spend = round(sum(line_prices), 2)
         positive_entries = [
-            (r, it) for r, it in entries if it.price is not None and float(it.price) > 0
+            (r, it) for r, it in entries if it.price is None or float(it.price) >= 0
         ]
         purchase_count = len(positive_entries)
 
@@ -418,7 +423,7 @@ def compute_parent_analytics(
         base_units: set[str] = set()
         for _, it in positive_entries:
             conv = _resolve_item_base_unit(it)
-            if conv is not None:
+            if conv is not None and conv[1] != "ct" and it.price is not None:
                 base_qty, base_unit = conv
                 convertible_prices.append(float(it.price) / base_qty)
                 base_units.add(base_unit)
@@ -504,7 +509,7 @@ def compute_grocery_predictions(
     grocery_pairs = [
         (r, it)
         for r, it in pairs
-        if it.item_type == "grocery" and it.price is not None and float(it.price) > 0
+        if it.item_type == "grocery" and it.price is not None and float(it.price) >= 0
     ]
     grocery_sorted = sorted(
         grocery_pairs,
@@ -521,7 +526,7 @@ def compute_grocery_predictions(
     for r, it in grocery_sorted:
         canon = it.canonical_name or it.name
         if canon:
-            variant_groups.setdefault((it.variant_id, canon.lower()), []).append((r, it))
+            variant_groups.setdefault((it.variant_id, variant_key(it)), []).append((r, it))
         if it.parent_category and it.parent_category.strip():
             raw_parent = it.parent_category.strip()
             p_key = raw_parent.lower()
@@ -536,24 +541,27 @@ def compute_grocery_predictions(
         raw_prices = [
             round(float(it.price), 2) for _, it in entries if it.price is not None
         ]
-        # Use per-unit price if all convertible with same base unit, else line price
+        # Unknown or incompatible units never fall back to unsafe line-price comparisons.
         unit_prices: list[float] = []
         base_units: set[str] = set()
-        for _, it in entries:
+        recent_entries = entries[-window:]
+        for _, it in recent_entries:
             conv = _resolve_item_base_unit(it)
             if conv is not None and it.price is not None:
-                unit_prices.append(round(float(it.price) / conv[0], 4))
+                unit_prices.append(float(it.price) / conv[0])
                 base_units.add(conv[1])
-        use_unit = len(unit_prices) == len(raw_prices) and len(base_units) == 1
-        series = unit_prices if use_unit else raw_prices
-        recent = series[-window:]
+        use_unit = len(unit_prices) == len(recent_entries) and len(base_units) == 1
+        series = unit_prices if use_unit else []
+        recent = series
         ready = len(series) >= min_buys
-        decimals = 4 if use_unit else 2
-        trend_eps = 1e-4 if use_unit else 0.01
+        incompatible = len(raw_prices) >= min_buys and not use_unit
+        decimals = 4
+        trend_eps = 1e-4
         variant_preds.append(
             {
                 "level": "variant",
                 "variant_id": sample.variant_id,
+                "variant_key": variant_key(sample),
                 "canonical_name": sample.canonical_name or sample.name,
                 "parent_category": sample.parent_category,
                 "base_unit": next(iter(base_units)) if use_unit else None,
@@ -563,7 +571,10 @@ def compute_grocery_predictions(
                     round(sum(recent) / len(recent), decimals) if ready else None
                 ),
                 "trend": _compute_trend(recent, eps=trend_eps),
-                "status": "ready" if ready else "insufficient_history",
+                "status": (
+                    "ready" if ready else "not_comparable" if incompatible
+                    else "insufficient_history"
+                ),
             }
         )
 

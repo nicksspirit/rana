@@ -89,6 +89,7 @@ def test_summary_excludes_backlog_and_includes_partial() -> None:
     assert summary["store_counts"] == {"Safeway": 2}
     assert summary["excluded_backlog_count"] == 1
     assert summary["partial_count"] == 1
+    assert "most_expensive_store" not in summary
 
 
 def test_variant_stats_median_stores_and_most_expensive() -> None:
@@ -234,9 +235,9 @@ def test_parent_analytics_excludes_tax_fees_and_handles_not_comparable() -> None
     assert by_parent["produce"]["unit_comparison_status"] == "comparable"
     assert by_parent["produce"]["base_unit"] == "oz"
 
-    # Eggs has cross-dimension (ct vs lb -> oz) -> must be "not comparable"
-    assert by_parent["eggs"]["unit_comparison_status"] == "not comparable"
-    assert by_parent["eggs"]["unit_price"] is None
+    # Count units do not participate in parent per-unit comparisons.
+    assert by_parent["eggs"]["unit_comparison_status"] == "comparable"
+    assert by_parent["eggs"]["base_unit"] == "oz"
     assert by_parent["eggs"]["total_spend"] == 10.00
 
     # Partial receipt line items count in most/least bought
@@ -447,3 +448,108 @@ def test_unconvertible_only_parent_prediction_and_not_comparable() -> None:
     preds = compute_grocery_predictions(receipts)
     assert preds["parents"][0]["status"] == "ready"
     assert preds["parents"][0]["predicted_price"] == pytest.approx(3.5, abs=0.01)
+
+
+def test_analytics_respects_explicit_units_unifies_sizes_and_handles_zero_and_missing_prices() -> None:
+    receipts = [
+        _receipt(i, receipt_date=f"2026-03-0{i}", items=[LineItem(
+            name=name, canonical_name="milk", variant_id=7, item_type="grocery",
+            parent_category="milk", price=price, quantity=quantity, unit=unit,
+        )])
+        for i, (name, price, quantity, unit) in enumerate([
+            ("MILK 1GAL", 0.0, 128, "fl oz"),
+            ("MILK 128 FL OZ", 8.0, 1, "gal"),
+            ("MILK 1GAL", 12.0, 1, "gal"),
+        ], start=1)
+    ]
+
+    stats = compute_variant_stats(receipts)
+    predictions = compute_grocery_predictions(receipts)
+
+    assert len(stats) == 1
+    assert stats[0]["variant_key"] == predictions["variants"][0]["variant_key"]
+    assert (stats[0]["size_value"], stats[0]["size_unit"]) == (1.0, "gal")
+    assert stats[0]["purchase_count"] == 3
+    assert stats[0]["median_price"] == 8.0
+    assert stats[0]["median_per_unit_price"] == pytest.approx(8.0 / 128.0, abs=1e-4)
+    assert predictions["variants"][0]["status"] == "ready"
+    assert predictions["variants"][0]["predicted_price"] == pytest.approx(0.0521, abs=1e-4)
+
+
+def test_package_counts_use_named_package_size_for_unit_price() -> None:
+    receipt = _receipt(1, items=[
+        LineItem(name="milk 1gal", price=16, quantity=2, unit="ea")
+    ])
+
+    result = compute_variant_stats([receipt])[0]
+
+    assert result["base_unit"] == "fl oz"
+    assert result["median_per_unit_price"] == 0.0625
+
+
+def test_explicit_count_is_not_multiplied_by_package_size() -> None:
+    receipt = _receipt(1, items=[
+        LineItem(name="eggs 12ct", price=3, quantity=12, unit="ct")
+    ])
+
+    result = compute_variant_stats([receipt])[0]
+
+    assert result["base_unit"] == "ct"
+    assert result["median_per_unit_price"] == 0.25
+
+
+def test_tiny_positive_quantity_does_not_crash_analytics() -> None:
+    receipt = _receipt(1, items=[
+        LineItem(name="milk", price=1, quantity=1e-12, unit="gal")
+    ])
+
+    result = compute_variant_stats([receipt])[0]
+
+    assert result["median_per_unit_price"] is not None
+
+
+def test_zero_quantity_is_not_a_measurable_unit() -> None:
+    receipt = _receipt(1, items=[LineItem(name="milk 1gal", price=4, quantity=0, unit="gal")])
+
+    result = compute_variant_stats([receipt])[0]
+
+    assert result["median_per_unit_price"] is None
+
+
+def test_parent_analytics_ignores_missing_prices_and_discrete_units_for_average() -> None:
+    receipts = [_receipt(1, items=[
+        LineItem(name="milk", canonical_name="milk", parent_category="milk", price=None, quantity=1, unit="gal"),
+        LineItem(name="eggs", canonical_name="eggs", parent_category="milk", price=4, quantity=12, unit="ct"),
+        LineItem(name="milk", canonical_name="milk", parent_category="milk", price=2, quantity=1, unit="gal"),
+        LineItem(name="discount", canonical_name="milk", parent_category="milk", price=-1, quantity=1, unit="gal"),
+    ])]
+
+    result = compute_parent_analytics(receipts)["parents"][0]
+
+    assert result["purchase_count"] == 3
+    assert result["total_spend"] == 5.0
+    assert result["unit_comparison_status"] == "comparable"
+    assert result["unit_price"] == pytest.approx(2 / 128, abs=1e-4)
+
+
+def test_variant_prediction_marks_incompatible_recent_window_and_shares_identity() -> None:
+    receipts = [
+        _receipt(
+            idx,
+            receipt_date=f"2026-03-0{idx}",
+            items=[LineItem(
+                name="MILK", canonical_name="milk", variant_id=1,
+                item_type="grocery", parent_category="milk", price=float(idx),
+                quantity=1, unit="gal" if idx < 4 else "bunch",
+            )],
+        )
+        for idx in range(1, 5)
+    ]
+
+    stats = compute_variant_stats(receipts)
+    predictions = compute_grocery_predictions(receipts)
+
+    assert len(stats) == 1
+    assert stats[0]["variant_key"] == predictions["variants"][0]["variant_key"]
+    assert predictions["variants"][0]["status"] == "not_comparable"
+    assert predictions["variants"][0]["predicted_price"] is None

@@ -32,13 +32,10 @@ def get_dashboard_variants(
     q: str | None = Query(default=None),
     date_from: str | None = Query(default=None),
     date_to: str | None = Query(default=None),
-    parent: str | None = Query(default=None),
     repo: ReceiptRepository = Depends(get_repo),
 ) -> dict[str, Any]:
     receipts = repo.list_receipts(limit=10000)
-    variants = compute_variant_stats(
-        receipts, q=q, date_from=date_from, date_to=date_to, parent=parent
-    )
+    variants = compute_variant_stats(receipts, q=q, date_from=date_from, date_to=date_to)
     return {"variants": variants, "total": len(variants)}
 
 

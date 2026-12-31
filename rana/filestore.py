@@ -35,6 +35,8 @@ def make_storage_key(sha256: str, ext: str) -> str:
 class FileStore(Protocol):
     def save(self, key: str, data: bytes) -> str: ...
 
+    def replace(self, key: str, data: bytes) -> str: ...
+
     def read_bytes(self, key: str) -> bytes: ...
 
     def delete(self, key: str) -> None: ...
@@ -63,6 +65,22 @@ class LocalFileStore:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, dest)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+        return cleaned
+
+    def replace(self, key: str, data: bytes) -> str:
+        cleaned = clean_key(key)
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=f".{cleaned[:8]}_", dir=self.root_dir)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.root_dir / cleaned)
         except Exception:
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
@@ -109,6 +127,11 @@ class InMemoryFileStore:
         cleaned = clean_key(key)
         if cleaned not in self._blobs:
             self._blobs[cleaned] = bytes(data)
+        return cleaned
+
+    def replace(self, key: str, data: bytes) -> str:
+        cleaned = clean_key(key)
+        self._blobs[cleaned] = bytes(data)
         return cleaned
 
     def read_bytes(self, key: str) -> bytes:
@@ -184,6 +207,9 @@ class S3FileStore:
             Bucket=self.bucket, Key=self._object_key(cleaned), Body=data
         )
         return cleaned
+
+    def replace(self, key: str, data: bytes) -> str:
+        return self.save(key, data)
 
     def read_bytes(self, key: str) -> bytes:
         cleaned = clean_key(key)

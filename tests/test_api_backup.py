@@ -5,7 +5,8 @@ import json
 import sqlite3
 import zipfile
 
-from rana.backup import MAX_MEMBER_BYTES, validate_backup_archive_members
+from rana.backup import MAX_MEMBER_BYTES, _restore_files, validate_backup_archive_members
+from rana.filestore import InMemoryFileStore
 from rana.schemas import LineItem, ReceiptExtraction
 from tests.conftest import StubProvider, make_readable_image
 
@@ -279,6 +280,105 @@ def test_restore_rejects_zip_bomb_and_manifest_checksum_mismatch(
     )
     assert res_img.status_code == 400
     assert "checksum" in res_img.json()["detail"].lower()
+
+
+def test_export_reports_disappeared_image_as_retryable_conflict(app_factory) -> None:
+    client, _, _ = app_factory()
+    image = make_readable_image(fmt="JPEG", width=400, seed=3)
+    created = client.post("/api/receipts", files={"file": ("r.jpg", image, "image/jpeg")})
+    assert created.status_code == 201
+    store = client.app.state.container.file_store
+
+    def missing_image(_key: str) -> bytes:
+        raise FileNotFoundError("gone")
+
+    store.read_bytes = missing_image
+    response = client.get("/api/backup/export")
+
+    assert response.status_code == 409
+    assert "retry the export" in response.json()["detail"].lower()
+
+
+def test_export_rejects_backup_over_restore_size_limit(app_factory, monkeypatch) -> None:
+    from rana import backup as backup_module
+
+    client, _, _ = app_factory()
+    monkeypatch.setattr(backup_module, "MAX_MEMBER_BYTES", 1)
+
+    response = client.get("/api/backup/export")
+
+    assert response.status_code == 413
+    assert "maximum backup member size" in response.json()["detail"].lower()
+
+
+def test_restore_second_image_failure_rolls_back_existing_and_new_files() -> None:
+    store = InMemoryFileStore()
+    store.save("existing.jpg", b"live")
+    original_save = store.save
+
+    def fail_new_file(key: str, data: bytes) -> str:
+        if key == "new.jpg":
+            raise OSError("simulated disk full")
+        return original_save(key, data)
+
+    store.replace = lambda key, data: original_save(key, data)
+    store.save = fail_new_file
+
+    import pytest
+
+    with pytest.raises(OSError, match="simulated disk full"):
+        _restore_files(store, [("existing.jpg", b"backup"), ("new.jpg", b"added")])
+
+    assert store.read_bytes("existing.jpg") == b"live"
+    assert not store.exists("new.jpg")
+
+
+def test_restore_image_write_failure_preserves_live_database_and_image(app_factory) -> None:
+    ext = ReceiptExtraction(
+        raw_text="SAFEWAY\\n2026-03-10\\nMILK 5.00\\nTOTAL 5.00",
+        merchant="Safeway",
+        address="100 Main St",
+        receipt_date="2026-03-10",
+        subtotal=5.00,
+        total=5.00,
+        line_items=[LineItem(name="MILK", price=5.00)],
+    )
+    client, _, _ = app_factory(
+        providers={"ocria-nano": StubProvider(handler=lambda *_a, **_kw: ext)}
+    )
+    image = make_readable_image(fmt="JPEG", width=400, seed=8)
+    created = client.post("/api/receipts", files={"file": ("r.jpg", image, "image/jpeg")})
+    rid = created.json()["id"]
+    key = created.json()["image_path"]
+    backup = client.get("/api/backup/export").content
+    newer = client.post("/api/receipts", files={"file": ("new.jpg", make_readable_image(fmt="JPEG", width=400, seed=9), "image/jpeg")})
+    newer_id = newer.json()["id"]
+    store = client.app.state.container.file_store
+    store.delete(key)
+    current_image = b"live image bytes"
+    store.save(key, current_image)
+    original_replace = store.replace
+
+    def fail_restore_replace(save_key: str, data: bytes) -> str:
+        if save_key == key:
+            raise OSError("simulated disk full")
+        return original_replace(save_key, data)
+
+    store.replace = fail_restore_replace
+
+    # Act
+    import pytest
+
+    with pytest.raises(OSError, match="simulated disk full"):
+        client.post(
+            "/api/backup/restore",
+            files={"file": ("backup.zip", backup, "application/zip")},
+        )
+
+    # Assert
+    assert client.get(f"/api/receipts/{rid}").status_code == 200
+    assert client.get(f"/api/receipts/{newer_id}").status_code == 200
+    assert store.read_bytes(key) == current_image
 
 
 def test_restore_overwrites_corrupted_image_and_migrates_older_db(

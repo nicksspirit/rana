@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFil
 from fastapi.concurrency import run_in_threadpool
 
 from rana.backup import (
+    MAX_BACKUP_ARCHIVE_BYTES,
     BackupValidationError,
     create_paired_backup,
     restore_paired_backup,
@@ -19,18 +20,23 @@ from rana.storage import ReceiptRepository
 
 router = APIRouter()
 
-_MAX_BACKUP_BYTES = 512 * 1024 * 1024
+_MAX_BACKUP_BYTES = MAX_BACKUP_ARCHIVE_BYTES
 
 
 async def _export_impl(
     settings: Settings,
     file_store: FileStore,
 ) -> Response:
-    zip_bytes = await run_in_threadpool(
-        create_paired_backup,
-        settings.db_path,
-        file_store,
-    )
+    try:
+        zip_bytes = await run_in_threadpool(
+            create_paired_backup,
+            settings.db_path,
+            file_store,
+        )
+    except BackupValidationError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     return Response(
         content=zip_bytes,

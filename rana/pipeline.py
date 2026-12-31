@@ -410,8 +410,10 @@ def _resolve_optional_cropped(
     cropped_bytes: bytes | None,
     cropped_filename: str | None,
     cropped_content_type: str | None,
+    *,
+    original_mime: str,
 ) -> tuple[bytes | None, str | None]:
-    if not cropped_bytes:
+    if not cropped_bytes or original_mime == "application/pdf":
         return None, None
     try:
         cropped_mime, _ = validate_media_bytes(
@@ -862,6 +864,16 @@ class ReceiptPipeline:
             chunks=tuple(chunk_records),
         )
 
+    def _save_preview(
+        self, original_sha256: str, data: bytes | None, mime_type: str | None
+    ) -> str | None:
+        if data is None:
+            return None
+        ext = "png" if mime_type == "image/png" else "jpg"
+        # A retake can adjust the same original without overwriting its old preview.
+        key = f"{original_sha256}-{compute_sha256(data)}.preview.{ext}"
+        return self.file_store.save(key, data)
+
     def ingest(
         self,
         image_bytes: bytes,
@@ -880,7 +892,7 @@ class ReceiptPipeline:
             return existing, False
 
         ocr_bytes, ocr_mime = _resolve_optional_cropped(
-            cropped_bytes, cropped_filename, cropped_content_type
+            cropped_bytes, cropped_filename, cropped_content_type, original_mime=mime_type
         )
         processed = self._process_image(
             image_bytes,
@@ -892,11 +904,13 @@ class ReceiptPipeline:
         )
         storage_key = make_storage_key(sha256, ext)
         image_path = self.file_store.save(storage_key, image_bytes)
+        preview_path = self._save_preview(sha256, ocr_bytes, ocr_mime)
         try:
             created = self.repo.create_receipt(
                 status=processed.status,
                 unreadable_reason=processed.unreadable_reason,
                 image_path=image_path,
+                preview_path=preview_path,
                 image_size_bytes=len(image_bytes),
                 image_sha256=sha256,
                 mime_type=mime_type,
@@ -908,6 +922,8 @@ class ReceiptPipeline:
             )
         except sqlite3.IntegrityError:
             if existing := self.repo.find_by_sha256(sha256):
+                if preview_path and preview_path != existing.preview_path:
+                    self.file_store.delete(preview_path)
                 return existing, False
             raise
         final = self._normalize_saved_receipt(created)
@@ -931,6 +947,7 @@ class ReceiptPipeline:
         cropped_bytes: bytes | None = None,
         cropped_filename: str | None = None,
         cropped_content_type: str | None = None,
+        preserve_preview: bool = False,
     ) -> ReceiptOut:
         prev = self.repo.get(receipt_id)
         if prev is None:
@@ -941,10 +958,11 @@ class ReceiptPipeline:
         if (existing := self.repo.find_by_sha256(sha256)) and existing.id != receipt_id:
             raise DuplicateReceiptError(existing)
 
-        image_path = self.file_store.save(make_storage_key(sha256, ext), image_bytes)
         ocr_bytes, ocr_mime = _resolve_optional_cropped(
-            cropped_bytes, cropped_filename, cropped_content_type
+            cropped_bytes, cropped_filename, cropped_content_type, original_mime=mime_type
         )
+        if preserve_preview and sha256 == prev.image_sha256 and ocr_bytes is None:
+            ocr_bytes, ocr_mime = self._read_adjusted_photo(prev)
         processed = self._process_image(
             image_bytes,
             mime_type,
@@ -954,12 +972,15 @@ class ReceiptPipeline:
         )
         manual_fields, manual_items = self.repo.get_manual_overrides(receipt_id)
         extraction = apply_sticky_edits(processed.extraction, manual_fields, manual_items)
+        image_path = self.file_store.save(make_storage_key(sha256, ext), image_bytes)
+        preview_path = self._save_preview(sha256, ocr_bytes, ocr_mime)
         try:
             updated = self.repo.update_receipt_retake(
                 receipt_id,
                 status=processed.status,
                 unreadable_reason=processed.unreadable_reason,
                 image_path=image_path,
+                preview_path=preview_path,
                 image_size_bytes=len(image_bytes),
                 image_sha256=sha256,
                 mime_type=mime_type,
@@ -980,11 +1001,12 @@ class ReceiptPipeline:
             raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
 
         self.repo.flag_missing_image(receipt_id, False)
-        if (
-            prev.image_path != image_path
-            and self.repo.find_by_sha256(prev.image_sha256) is None
-        ):
-            self.file_store.delete(prev.image_path)
+        for old_path in (prev.image_path, prev.preview_path):
+            if (
+                old_path and old_path not in (image_path, preview_path)
+                and not self.repo.has_media_reference(old_path)
+            ):
+                self.file_store.delete(old_path)
         refreshed = self.repo.get(receipt_id) or updated
         final = self._normalize_saved_receipt(refreshed, ocr_reran=True)
         return self._maybe_enqueue_enrichment(
@@ -1008,25 +1030,52 @@ class ReceiptPipeline:
             filename=filename,
             content_type=content_type,
             provider=provider,
+            preserve_preview=True,
         )
 
-    def read_media(self, receipt_id: int) -> tuple[ReceiptOut, bytes]:
+    def _receipt_for_media(self, receipt_id: int) -> ReceiptOut:
         receipt = self.repo.get(receipt_id)
         if receipt is None:
             raise ReceiptNotFoundError(f"Receipt {receipt_id} not found")
+        return receipt
+
+    def _read_original(self, receipt: ReceiptOut) -> bytes:
         try:
-            data = self.file_store.read_bytes(receipt.image_path)
+            return self.file_store.read_bytes(receipt.image_path)
         except FileNotFoundError as exc:
-            self.repo.flag_missing_image(receipt_id, True)
+            self.repo.flag_missing_image(receipt.id, True)
             raise ReceiptNotFoundError(
-                f"Media file missing for receipt {receipt_id}"
+                f"Media file missing for receipt {receipt.id}"
             ) from exc
-        return receipt, data
+
+    def read_media(self, receipt_id: int) -> tuple[ReceiptOut, bytes]:
+        receipt = self._receipt_for_media(receipt_id)
+        return receipt, self._read_original(receipt)
+
+    def _read_adjusted_photo(
+        self, receipt: ReceiptOut
+    ) -> tuple[bytes | None, str | None]:
+        path = receipt.preview_path
+        if path is not None:
+            try:
+                data = self.file_store.read_bytes(path)
+            except FileNotFoundError:
+                pass
+            else:
+                return data, "image/png" if path.endswith(".png") else "image/jpeg"
+        return None, None
+
+    def _preview_source(self, receipt_id: int) -> tuple[ReceiptOut, bytes, str]:
+        receipt = self._receipt_for_media(receipt_id)
+        adjusted, mime_type = self._read_adjusted_photo(receipt)
+        if adjusted is not None and mime_type is not None:
+            return receipt, adjusted, mime_type
+        return receipt, self._read_original(receipt), receipt.mime_type
 
     def get_preview(self, receipt_id: int) -> tuple[bytes, str]:
-        receipt, media_bytes = self.read_media(receipt_id)
-        if receipt.mime_type != "application/pdf":
-            return media_bytes, receipt.mime_type
+        _, media_bytes, mime_type = self._preview_source(receipt_id)
+        if mime_type != "application/pdf":
+            return media_bytes, mime_type
         local_provider = self.registry.providers.get("ocria-nano")
         if local_provider is None or not hasattr(local_provider, "render_pdf_preview"):
             raise UnreadablePreviewError("PDF preview renderer is unavailable")
@@ -1037,7 +1086,11 @@ class ReceiptPipeline:
 
     def enrich(self, receipt_id: int, *, provider: str | None = None) -> ReceiptOut:
         existing, image_bytes = self.read_media(receipt_id)
-        processed = self._process_image(image_bytes, existing.mime_type, provider)
+        adjusted, adjusted_mime = self._read_adjusted_photo(existing)
+        processed = self._process_image(
+            image_bytes, existing.mime_type, provider,
+            ocr_image_bytes=adjusted, ocr_mime_type=adjusted_mime,
+        )
         target = resolve_enrichment_result(existing, processed)
         manual_fields, manual_items = self.repo.get_manual_overrides(receipt_id)
         sticky_extraction = apply_sticky_edits(
@@ -1153,12 +1206,13 @@ class ReceiptPipeline:
         return self._normalize_saved_receipt(updated, ocr_reran=rows_changed)
 
     def delete_receipt(self, receipt_id: int) -> bool:
-        image_path = self.repo.delete_receipt(receipt_id)
-        if image_path is None:
+        paths = self.repo.delete_receipt(receipt_id)
+        if not paths:
             return False
         self.repo.refresh_suggested_aliases()
-        if self.repo.count_receipts_with_image_path(image_path) == 0:
-            self.file_store.delete(image_path)
+        for path in paths:
+            if not self.repo.has_media_reference(path):
+                self.file_store.delete(path)
         return True
 
     def resolve_duplicate(self, receipt_id: int, action: str) -> dict[str, Any]:
@@ -1191,8 +1245,8 @@ class ReceiptPipeline:
         )
 
     def get_highlights(self, receipt_id: int) -> ReceiptHighlightsOut:
-        receipt, image_bytes = self.read_media(receipt_id)
-        cache_key = f"highlights:v1:{receipt.image_sha256}:{_WORKING_MAX_WIDTH}"
+        receipt, image_bytes, mime_type = self._preview_source(receipt_id)
+        cache_key = f"highlights:v1:{compute_sha256(image_bytes)}:{_WORKING_MAX_WIDTH}"
         if self.cache is not None and (cached := self.cache.get(cache_key)) is not None:
             payload = json.loads(cached.decode("utf-8"))
             return ReceiptHighlightsOut(
@@ -1204,7 +1258,7 @@ class ReceiptPipeline:
             )
 
         local_provider = self.registry.providers.get("ocria-nano")
-        if receipt.mime_type == "application/pdf":
+        if mime_type == "application/pdf":
             if local_provider is not None and hasattr(
                 local_provider, "extract_highlights"
             ):
@@ -1217,7 +1271,7 @@ class ReceiptPipeline:
             else:
                 img_w, img_h, raw_boxes = 0, 0, []
         else:
-            work_bytes, _ = _prepare_working_image(image_bytes, receipt.mime_type)
+            work_bytes, _ = _prepare_working_image(image_bytes, mime_type)
             if local_provider is not None and hasattr(
                 local_provider, "extract_highlights"
             ):

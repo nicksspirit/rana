@@ -1,5 +1,5 @@
 import { OfflineCaptureQueue } from "./queue.js";
-import { autoCropReceipt } from "./autocrop.js";
+import { autoCropReceipt, canvasToJpegBlob, drawReceiptImage, loadImageFromBlob } from "./autocrop.js";
 import { renderDashboardView } from "./views.js";
 
 const RECEIPTS_CACHE_KEY = "rana:receipts-cache";
@@ -45,6 +45,7 @@ const state = {
 
 let detailRenderSeq = 0;
 let detailActionBusy = false;
+let photoReviewBusy = false;
 let enrichmentPollInFlight = false;
 
 const highlightsCache = new Map();
@@ -77,6 +78,7 @@ const els =
         chooseBtn: document.getElementById("choose-btn"),
         cameraInput: document.getElementById("camera-input"),
         fileInput: document.getElementById("file-input"),
+        photoReview: document.getElementById("photo-review"),
         batchChooseBtn: document.getElementById("batch-choose-files-btn"),
         batchFilesInput: document.getElementById("batch-files-input"),
         syncNowBtn: document.getElementById("sync-now-btn"),
@@ -293,6 +295,7 @@ export function inferMimeType(file) {
 }
 
 const queue = new OfflineCaptureQueue({
+  preparePhoto: autoCropReceipt,
   onSynced(receipt) {
     const label = receipt.merchant || `Receipt #${receipt.id}`;
     if (receipt.duplicate) {
@@ -309,6 +312,51 @@ const queue = new OfflineCaptureQueue({
   },
 });
 
+// undefined means no change; null restores the original without adjustments.
+async function reviewSavedPhoto(adjustedPhoto, originalPhoto) {
+  const dialog = els.photoReview;
+  if (!dialog?.showModal || photoReviewBusy) return undefined;
+  photoReviewBusy = true;
+
+  const preview = dialog.querySelector("canvas");
+  const rotate = dialog.querySelector("[data-rotate]");
+  const toggle = dialog.querySelector("[data-original]");
+  let adjusted, original;
+  try {
+    adjusted = await loadImageFromBlob(adjustedPhoto);
+    original = await loadImageFromBlob(originalPhoto);
+    let turns = 0;
+    let useOriginal = false;
+    const image = () => useOriginal ? original.img : adjusted.img;
+    const render = () => drawReceiptImage(preview, image(), turns, 800);
+    render();
+    rotate.onclick = () => {
+      turns = (turns + 1) % 4;
+      render();
+    };
+    toggle.onclick = () => {
+      useOriginal = !useOriginal;
+      turns = 0;
+      toggle.textContent = useOriginal ? "Show adjusted" : "Show original";
+      render();
+    };
+    dialog.returnValue = "";
+    dialog.showModal();
+    await new Promise((resolve) => dialog.addEventListener("close", resolve, { once: true }));
+    if (dialog.returnValue !== "use" || (!useOriginal && !turns)) return undefined;
+    if (!turns) return null;
+    drawReceiptImage(preview, image(), turns);
+    return await canvasToJpegBlob(preview);
+  } finally {
+    rotate.onclick = toggle.onclick = null;
+    toggle.textContent = "Show original";
+    preview.width = preview.height = 0;
+    adjusted?.revoke();
+    original?.revoke();
+    photoReviewBusy = false;
+  }
+}
+
 async function handleFiles(fileList) {
   const files = Array.from(fileList || []);
   if (!files.length) return;
@@ -324,7 +372,6 @@ async function handleFiles(fileList) {
       continue;
     }
 
-    const canAutoCrop = isLikelySupportedImage(file);
     if (!isSupportedReceiptFile(file)) {
       showToast(
         `${file.name || "File"} is not a JPG, PNG, or PDF. Queuing for server check`,
@@ -332,27 +379,16 @@ async function handleFiles(fileList) {
       );
     }
 
-    let croppedBlob = null;
-    if (canAutoCrop && cropEnabled) {
-      const cropRes = await autoCropReceipt(file, { enabled: true });
-      if (cropRes.didCrop && cropRes.croppedBlob) {
-        croppedBlob = cropRes.croppedBlob;
-      }
-    }
-
     try {
       const item = await queue.enqueue(file, {
         filename: file.name || "receipt.jpg",
         mimeType: inferMimeType(file),
         provider,
-        croppedBlob,
+        needsPreparation: cropEnabled && isLikelySupportedImage(file),
       });
       queued += 1;
-      const cropSuffix = croppedBlob ? " (auto-cropped)" : "";
       if (single) showToast(
-        navigator.onLine
-          ? `Queued ${item.filename}${cropSuffix} — syncing`
-          : `Saved ${item.filename}${cropSuffix} offline`,
+        navigator.onLine ? `Queued ${item.filename}` : `Saved ${item.filename} offline`,
         navigator.onLine ? "ok" : "warn"
       );
     } catch (err) {
@@ -362,14 +398,12 @@ async function handleFiles(fileList) {
 
   if (!single && queued) {
     showToast(
-      navigator.onLine ? `Queued ${queued} files — syncing` : `Saved ${queued} files offline`,
+      navigator.onLine ? `Queued ${queued} files` : `Saved ${queued} files offline`,
       navigator.onLine ? "ok" : "warn"
     );
   }
 
-  if (navigator.onLine) {
-    void queue.flush();
-  }
+  if (queued) void queue.flush().catch(() => showToast("Queue paused. Try Sync now", "warn"));
 }
 
 function renderQueue(items) {
@@ -395,7 +429,7 @@ function renderQueue(items) {
         ? `<div class="queue-item-error">${escapeHtml(item.lastError)}</div>`
         : "";
       const dupTag = item.duplicate ? " · duplicate" : "";
-      const cropTag = item.croppedBlob ? " · cropped" : "";
+      const cropTag = item.croppedBlob ? " · photo adjusted" : item.needsPreparation ? " · auto-crop pending" : "";
       return `
         <li class="queue-item" data-id="${escapeHtml(item.id)}">
           <div class="queue-item-meta">
@@ -844,8 +878,7 @@ function renderReceiptDetail(receipt) {
 
   const isPdf = receipt.mime_type === "application/pdf";
   const baseImgUrl = receipt.image_url || `/api/receipts/${receipt.id}/image`;
-  const previewBase = isPdf ? `/api/receipts/${receipt.id}/preview` : baseImgUrl;
-  const imgUrl = `${previewBase}?v=${encodeURIComponent(receipt.updated_at || Date.now())}`;
+  const imgUrl = `/api/receipts/${receipt.id}/preview?v=${encodeURIComponent(receipt.updated_at || Date.now())}`;
   const pdfLinkHtml = isPdf
     ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(baseImgUrl)}" target="_blank" rel="noopener">Open PDF</a>`
     : "";
@@ -900,6 +933,7 @@ function renderReceiptDetail(receipt) {
           <span class="subsection-title">${isPdf ? "Receipt PDF" : "Receipt photo"}</span>
           <div class="photo-panel-actions">
             ${pdfLinkHtml}
+            ${!isPdf && !receipt.missing_image ? `<button class="btn btn-secondary btn-sm" type="button" id="detail-rotate-btn">Adjust photo</button>` : ""}
             <button class="btn btn-secondary btn-sm" type="button" id="detail-highlights-btn" aria-pressed="false">
               ${ICONS.scan}
               <span id="detail-highlights-label">Show scan highlights</span>
@@ -983,6 +1017,9 @@ function renderReceiptDetail(receipt) {
     void toggleAddressApproval(receipt, addressApprovalBtn.dataset.approval)
   );
   const highlightsBtn = document.getElementById("detail-highlights-btn");
+  document.getElementById("detail-rotate-btn")?.addEventListener("click", () =>
+    void updateReceiptPhoto(null, { previewUrl: imgUrl, originalUrl: baseImgUrl })
+  );
   const highlightsLabel = document.getElementById("detail-highlights-label");
   const hlLayer = document.getElementById("detail-hl-layer");
   const hlLegend = document.getElementById("detail-hl-legend");
@@ -1216,40 +1253,52 @@ async function openReceiptDetail(id) {
   }
 }
 
-async function handleRetakeFile(file) {
-  if (!file || !state.activeReceiptId || detailActionBusy) return;
+async function fetchReceiptPhoto(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Could not load receipt photo (HTTP ${response.status})`);
+  return response.blob();
+}
+
+async function updateReceiptPhoto(file, { previewUrl, originalUrl } = {}) {
+  if ((!file && !previewUrl) || !state.activeReceiptId || detailActionBusy) return;
   if (!navigator.onLine) {
-    showToast("You are offline. Retake requires a connection to upload", "err");
+    showToast("You are offline. Updating a saved receipt photo requires a connection", "err");
     return;
   }
 
   const receiptId = state.activeReceiptId;
   const seq = detailRenderSeq;
   detailActionBusy = true;
-  const retakeCamBtn = document.getElementById("detail-retake-camera-btn");
-  const retakeFileBtn = document.getElementById("detail-retake-file-btn");
-  const reprocessBtn = document.getElementById("detail-reprocess-btn");
-  if (retakeCamBtn) retakeCamBtn.disabled = true;
-  if (retakeFileBtn) retakeFileBtn.disabled = true;
-  if (reprocessBtn) reprocessBtn.disabled = true;
-
-  const formData = new FormData();
-  formData.append("file", file, file.name || "retake.jpg");
+  const buttons = els.detailBody.querySelectorAll(
+    "#detail-retake-camera-btn, #detail-retake-file-btn, #detail-reprocess-btn, #detail-rotate-btn"
+  );
+  for (const button of buttons) button.disabled = true;
+  const isCurrent = () => state.activeReceiptId === receiptId && detailRenderSeq === seq;
 
   try {
-    if (isLikelySupportedImage(file) && isAutoCropEnabled()) {
-      const cropRes = await autoCropReceipt(file, { enabled: true });
-      if (cropRes.didCrop && cropRes.croppedBlob) {
-        formData.append("cropped_file", cropRes.croppedBlob, "cropped.jpg");
-      }
+    let croppedBlob = null;
+    if (previewUrl) {
+      const [original, preview] = await Promise.all([
+        fetchReceiptPhoto(originalUrl), fetchReceiptPhoto(previewUrl),
+      ]);
+      if (!isCurrent()) return;
+      croppedBlob = await reviewSavedPhoto(preview, original);
+      if (croppedBlob === undefined) return;
+      file = original;
+    } else if (isAutoCropEnabled() && isLikelySupportedImage(file)) {
+      croppedBlob = await autoCropReceipt(file);
     }
+    if (!isCurrent()) return;
+    const formData = new FormData();
+    formData.append("file", file, file.name || "retake.jpg");
+    if (croppedBlob) formData.append("cropped_file", croppedBlob, "cropped.jpg");
 
     const provider = els.providerSelect.value;
     const url = provider
       ? `/api/receipts/${receiptId}/retake?provider=${encodeURIComponent(provider)}`
       : `/api/receipts/${receiptId}/retake`;
 
-    showToast("Uploading replacement photo...", "ok");
+    showToast(previewUrl ? "Saving receipt photo..." : "Uploading replacement photo...", "ok");
     const res = await fetch(url, { method: "POST", body: formData });
     if (!res.ok) {
       const errBody = await res.json().catch(() => null);
@@ -1258,7 +1307,7 @@ async function handleRetakeFile(file) {
     const updated = await res.json();
     clearHighlightsForReceipt(receiptId);
     void refreshReceipts();
-    if (state.activeReceiptId !== receiptId || detailRenderSeq !== seq) return;
+    if (!isCurrent()) return;
     showToast(`Updated receipt #${updated.id} (${statusLabel(updated.status)})`, "ok");
     detailActionBusy = false;
     renderReceiptDetail(updated);
@@ -1266,10 +1315,8 @@ async function handleRetakeFile(file) {
     showToast(err.message, "err");
   } finally {
     detailActionBusy = false;
-    if (state.activeReceiptId === receiptId && detailRenderSeq === seq) {
-      if (retakeCamBtn) retakeCamBtn.disabled = false;
-      if (retakeFileBtn) retakeFileBtn.disabled = false;
-      if (reprocessBtn) reprocessBtn.disabled = false;
+    if (isCurrent()) {
+      for (const button of buttons) button.disabled = false;
     }
   }
 }
@@ -1295,7 +1342,7 @@ function bindEvents() {
   });
 
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !els.detailModal.hidden) {
+    if (e.key === "Escape" && !els.photoReview?.open && !els.detailModal.hidden) {
       closeDetailModal();
     }
   });
@@ -1516,8 +1563,8 @@ function bindEvents() {
     }
   });
 
-  els.retakeCameraInput.addEventListener("change", (e) => void handleRetakeFile(e.target.files?.[0]));
-  els.retakeFileInput.addEventListener("change", (e) => void handleRetakeFile(e.target.files?.[0]));
+  els.retakeCameraInput.addEventListener("change", (e) => void updateReceiptPhoto(e.target.files?.[0]));
+  els.retakeFileInput.addEventListener("change", (e) => void updateReceiptPhoto(e.target.files?.[0]));
 
 
   queue.on("change", (e) => renderQueue(e.detail?.items || []));
@@ -1622,10 +1669,8 @@ async function init() {
   renderQueue(items);
   queue.startAutoSync();
 
+  void queue.checkHealthAndFlush();
   await Promise.all([loadProviders(), refreshReceipts(), loadBacklog(), loadAliasSuggestions()]);
-  if (navigator.onLine) {
-    void queue.checkHealthAndFlush();
-  }
 }
 
 // A tab tap also scrolls, since the capture area above can fill the whole screen.
@@ -2023,9 +2068,8 @@ async function deleteReceiptById(receiptId) {
 }
 
 function duplicateColumnHtml(receipt, label) {
-  const isPdf = receipt.mime_type === "application/pdf";
   const original = receipt.image_url || `/api/receipts/${receipt.id}/image`;
-  const preview = isPdf ? `/api/receipts/${receipt.id}/preview` : original;
+  const preview = `/api/receipts/${receipt.id}/preview`;
   const items = (receipt.line_items || [])
     .map((it) => `<li><span>${escapeHtml(it.name)}</span><span class="mono">${escapeHtml(formatMoney(it.price, receipt.currency))}</span></li>`)
     .join("");

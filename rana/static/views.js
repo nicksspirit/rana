@@ -35,7 +35,14 @@ export function renderDashboardView(container, data) {
     : "No stores yet";
 
   const predByVariant = new Map(
-    varPreds.map((p) => [`${p.variant_id ?? ""}:${(p.canonical_name || "").toLowerCase()}`, p])
+    varPreds.flatMap((p) => [
+      ...(p.variant_key ? [[`key:${p.variant_key}`, p]] : []),
+      [`legacy:${p.variant_id ?? ""}:${(p.canonical_name || "").toLowerCase()}`, p],
+    ])
+  );
+  const duplicateNames = new Set(
+    variants.filter((v) => variants.filter((other) => (other.canonical_name || "").toLowerCase() === (v.canonical_name || "").toLowerCase()).length > 1)
+      .map((v) => (v.canonical_name || "").toLowerCase())
   );
   const predByParent = new Map(
     parentPreds.map((p) => [(p.parent_category || "").toLowerCase(), p])
@@ -57,8 +64,8 @@ export function renderDashboardView(container, data) {
         <div class="kpi-value num">${fmtMoney(summary.average_receipt)}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Most Expensive Store</div>
-        <div class="kpi-value">${escapeHtml(summary.most_expensive_store || "--")}</div>
+        <div class="kpi-label">Stores</div>
+        <div class="kpi-value">${storeEntries.length}</div>
         <div class="kpi-sub mono-meta">${storeText}</div>
       </div>
     </div>
@@ -116,6 +123,8 @@ export function renderDashboardView(container, data) {
                       ? `<span class="mono-meta">--</span>`
                       : pred.status === "ready"
                         ? `<span class="num">${fmtMoney(pred.predicted_price)}</span> <span class="mono-meta">(${escapeHtml(pred.trend)})</span>`
+                        : pred.status === "not_comparable"
+                        ? `<span class="mono-meta">not comparable</span>`
                         : `<span class="mono-meta">not enough data</span>`;
                     return `
                       <tr>
@@ -153,30 +162,37 @@ export function renderDashboardView(container, data) {
               <tbody>
                 ${variants
                   .map((v) => {
-                    const pred = predByVariant.get(
-                      `${v.variant_id ?? ""}:${(v.canonical_name || "").toLowerCase()}`
-                    );
+                    const pred = v.variant_key
+                      ? predByVariant.get(`key:${v.variant_key}`)
+                      : predByVariant.get(`legacy:${v.variant_id ?? ""}:${(v.canonical_name || "").toLowerCase()}`);
                     const predHtml =
                       v.item_type !== "grocery" || !pred
                         ? `<span class="mono-meta">--</span>`
                         : pred.status === "ready"
                           ? `<span class="num">${pred.base_unit ? fmtUnitMoney(pred.predicted_price, pred.base_unit) : fmtMoney(pred.predicted_price)}</span> <span class="mono-meta">(${escapeHtml(pred.trend)})</span>`
-                          : `<span class="mono-meta">not enough data</span>`;
+                          : pred.status === "not_comparable"
+                            ? `<span class="mono-meta">not comparable</span>`
+                            : `<span class="mono-meta">not enough data</span>`;
                     const hier = [v.parent_category, v.subcategory].filter(Boolean).join(" > ");
-                    const medianHtml =
-                      v.median_per_unit_price !== null && v.median_per_unit_price !== undefined
-                        ? fmtUnitMoney(v.median_per_unit_price, v.base_unit)
-                        : fmtMoney(v.median_price);
+                    const size = [v.size_value, v.size_unit].filter((part) => part !== null && part !== undefined && part !== "").join(" ");
+                    const variantLabel = duplicateNames.has((v.canonical_name || "").toLowerCase()) && size
+                      ? `${v.canonical_name} · ${size}`
+                      : v.canonical_name;
+                    const chainCounts = (v.history || []).reduce((counts, item) => {
+                      counts[item.store] = (counts[item.store] || 0) + 1;
+                      return counts;
+                    }, {});
+                    const medianHtml = fmtUnitMoney(v.median_per_unit_price, v.base_unit);
                     return `
                       <tr>
                         <td>
-                          <div><strong>${escapeHtml(v.canonical_name)}</strong></div>
+                          <div><strong>${escapeHtml(variantLabel)}</strong></div>
                           <div class="mono-meta">${escapeHtml(v.item_type)}${hier ? ` · ${escapeHtml(hier)}` : ""}</div>
                         </td>
                         <td class="num">${v.purchase_count}</td>
                         <td class="num">${medianHtml}</td>
                         <td class="num">${fmtMoney(v.min_price)} / ${fmtMoney(v.max_price)}</td>
-                        <td>${escapeHtml((v.stores || []).join(", ") || "--")}</td>
+                        <td>${escapeHtml(`${v.store_count ?? (v.stores || []).length} chains: ${(v.stores || []).map((store) => chainCounts[store] ? `${store} (${chainCounts[store]})` : store).join(", ") || "--"}`)}</td>
                         <td>${escapeHtml(v.most_expensive_store || "--")}</td>
                         <td class="num">${predHtml}</td>
                       </tr>
