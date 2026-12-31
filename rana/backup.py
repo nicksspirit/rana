@@ -18,6 +18,7 @@ from rana.storage import ReceiptRepository
 MAX_BACKUP_ENTRIES = 10_000
 MAX_MEMBER_BYTES = 100 * 1024 * 1024
 MAX_TOTAL_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
+MAX_BACKUP_ARCHIVE_BYTES = 512 * 1024 * 1024
 
 _SQLITE_TIMEOUT_S = 30.0
 _RESTORE_LOCK = threading.Lock()
@@ -131,8 +132,17 @@ def create_paired_backup(db_path: Path, file_store: FileStore) -> bytes:
 
         db_bytes = snap_path.read_bytes()
 
+    if len(db_bytes) > MAX_MEMBER_BYTES:
+        raise BackupValidationError(
+            f"Database exceeds maximum backup member size ({MAX_MEMBER_BYTES} bytes)"
+        )
+    total_uncompressed_bytes = len(db_bytes)
     db_sha256 = _sha256_bytes(db_bytes)
     keys = sorted(file_store.list_keys())
+    if len(keys) + 3 > MAX_BACKUP_ENTRIES:
+        raise BackupValidationError(
+            f"Backup exceeds maximum entry count ({MAX_BACKUP_ENTRIES})"
+        )
     file_sha256s: dict[str, str] = {}
 
     buf = io.BytesIO()
@@ -142,8 +152,19 @@ def create_paired_backup(db_path: Path, file_store: FileStore) -> bytes:
         for key in keys:
             try:
                 blob = file_store.read_bytes(key)
-            except FileNotFoundError:
-                continue
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(
+                    f"Image {key!r} disappeared during backup export; retry the export"
+                ) from exc
+            if len(blob) > MAX_MEMBER_BYTES:
+                raise BackupValidationError(
+                    f"Image {key!r} exceeds maximum backup member size ({MAX_MEMBER_BYTES} bytes)"
+                )
+            if total_uncompressed_bytes + len(blob) > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                raise BackupValidationError(
+                    f"Backup exceeds maximum total uncompressed size ({MAX_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+                )
+            total_uncompressed_bytes += len(blob)
             file_sha256s[key] = _sha256_bytes(blob)
             zf.writestr(f"receipt_images/{key}", blob)
 
@@ -154,8 +175,22 @@ def create_paired_backup(db_path: Path, file_store: FileStore) -> bytes:
             "image_count": len(file_sha256s),
             "file_sha256s": file_sha256s,
         }
-        zf.writestr("manifest.json", json.dumps(manifest, indent=2, sort_keys=True))
-    return buf.getvalue()
+        manifest_bytes = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
+        if len(manifest_bytes) > MAX_MEMBER_BYTES:
+            raise BackupValidationError(
+                f"Manifest exceeds maximum backup member size ({MAX_MEMBER_BYTES} bytes)"
+            )
+        if total_uncompressed_bytes + len(manifest_bytes) > MAX_TOTAL_UNCOMPRESSED_BYTES:
+            raise BackupValidationError(
+                f"Backup exceeds maximum total uncompressed size ({MAX_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+            )
+        zf.writestr("manifest.json", manifest_bytes)
+    archive_bytes = buf.getvalue()
+    if len(archive_bytes) > MAX_BACKUP_ARCHIVE_BYTES:
+        raise BackupValidationError(
+            f"Backup archive exceeds maximum allowed size ({MAX_BACKUP_ARCHIVE_BYTES} bytes)"
+        )
+    return archive_bytes
 
 
 def _validate_sqlite_snapshot(snap_path: Path) -> None:
@@ -210,18 +245,42 @@ def _verify_manifest(
                 raise BackupValidationError(f"Backup image checksum mismatch for {key}")
 
 
-def _restore_file_overwrite_if_differ(
-    file_store: FileStore, key: str, blob: bytes
+def _rollback_files(
+    file_store: FileStore, previous: dict[str, bytes | None]
 ) -> None:
-    if file_store.exists(key):
+    errors: list[tuple[str, Exception]] = []
+    for key, old_blob in reversed(tuple(previous.items())):
         try:
-            existing = file_store.read_bytes(key)
-        except FileNotFoundError:
-            existing = None
-        if existing == blob:
-            return
-        file_store.delete(key)
-    file_store.save(key, blob)
+            if old_blob is None:
+                file_store.delete(key)
+            else:
+                file_store.replace(key, old_blob)
+        except Exception as exc:
+            errors.append((key, exc))
+    if errors:
+        details = ", ".join(f"{key}: {exc}" for key, exc in errors)
+        raise OSError(f"Could not roll back restored image(s): {details}") from errors[0][1]
+
+
+def _restore_files(
+    file_store: FileStore, image_entries: Sequence[tuple[str, bytes]]
+) -> dict[str, bytes | None]:
+    previous: dict[str, bytes | None] = {}
+    try:
+        for key, blob in image_entries:
+            if file_store.exists(key):
+                existing = file_store.read_bytes(key)
+                if existing == blob:
+                    continue
+                previous[key] = existing
+                file_store.replace(key, blob)
+            else:
+                previous[key] = None
+                file_store.save(key, blob)
+    except Exception:
+        _rollback_files(file_store, previous)
+        raise
+    return previous
 
 
 def restore_paired_backup(
@@ -303,8 +362,18 @@ def restore_paired_backup(
                         f"Backup database migration failed: {exc}"
                     ) from exc
 
-                # Atomic SQLite restore via Connection.backup into live db_path
+                # Restore images first, but keep their prior state until the DB commits.
+                previous_images = _restore_files(file_store, image_entries)
+
                 db_path.parent.mkdir(parents=True, exist_ok=True)
+                live_db = Path(tmpdir) / "live-rana.db"
+                live_conn = sqlite3.connect(str(db_path), timeout=_SQLITE_TIMEOUT_S)
+                snapshot_conn = sqlite3.connect(str(live_db), timeout=_SQLITE_TIMEOUT_S)
+                try:
+                    live_conn.backup(snapshot_conn)
+                finally:
+                    snapshot_conn.close()
+                    live_conn.close()
                 src_conn = sqlite3.connect(str(tmp_db), timeout=_SQLITE_TIMEOUT_S)
                 dst_conn = sqlite3.connect(str(db_path), timeout=_SQLITE_TIMEOUT_S)
                 try:
@@ -314,15 +383,21 @@ def restore_paired_backup(
                             "UPDATE enrichment_jobs SET attempt_token = NULL"
                         )
                     src_conn.backup(dst_conn)
+                except Exception:
+                    dst_conn.close()
+                    dst_conn = sqlite3.connect(str(db_path), timeout=_SQLITE_TIMEOUT_S)
+                    original_conn = sqlite3.connect(str(live_db), timeout=_SQLITE_TIMEOUT_S)
+                    try:
+                        original_conn.backup(dst_conn)
+                    finally:
+                        original_conn.close()
+                    _rollback_files(file_store, previous_images)
+                    raise
                 finally:
                     dst_conn.close()
                     src_conn.close()
 
-        # Restore image files into FileStore (overwriting corrupted/stale files)
-        restored_files = 0
-        for key, blob in image_entries:
-            _restore_file_overwrite_if_differ(file_store, key, blob)
-            restored_files += 1
+        restored_files = len(image_entries)
 
         # Force re-initialize so WAL mode and schema migrations are guaranteed
         repo.initialize(force=True)

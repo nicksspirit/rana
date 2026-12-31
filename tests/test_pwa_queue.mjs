@@ -6,7 +6,7 @@ import {
   computeSha256,
   sha256Fallback,
 } from "../rana/static/queue.js";
-import { planAutoCropSource, validateAutoCropOutput } from "../rana/static/autocrop.js";
+import { planAutoCropSource, planReceiptCrop, validateAutoCropOutput } from "../rana/static/autocrop.js";
 import {
   escapeHtml,
   formatBytes,
@@ -92,6 +92,92 @@ test("offline capture saves blob & metadata and survives queue reload", async ()
   assert.equal(items[0].sha256, queued.sha256);
   const restoredBytes = Array.from(new Uint8Array(await items[0].blob.arrayBuffer()));
   assert.deepEqual(restoredBytes, payload);
+});
+
+test("an offline capture persists first and can be prepared after reopening", async () => {
+  // Arrange
+  const storage = new MemoryQueueStore();
+  const original = makeBlob([1, 2, 3]);
+  const adjusted = makeBlob([4, 5, 6], "image/jpeg");
+  const fetches = [];
+  const first = new OfflineCaptureQueue({ storage });
+  const capture = await first.enqueue(original, { needsPreparation: true });
+  const reopened = new OfflineCaptureQueue({
+    storage,
+    isOnline: () => false,
+    preparePhoto: async (blob) => {
+      assert.deepEqual(await blob.arrayBuffer(), await original.arrayBuffer());
+      return adjusted;
+    },
+    fetchImpl: async (...args) => fetches.push(args),
+  });
+
+  // Act
+  await reopened.checkHealthAndFlush();
+
+  // Assert
+  assert.equal(capture.status, "pending");
+  assert.equal(capture.needsPreparation, true);
+  assert.equal(capture.croppedBlob, null);
+  const [item] = await reopened.listItems();
+  assert.equal(item.status, "pending");
+  assert.equal(item.needsPreparation, false);
+  assert.equal(item.croppedBlob, adjusted);
+  assert.deepEqual(fetches, []);
+});
+
+test("slow photo preparation does not delay saving the next capture", async () => {
+  // Arrange
+  const { promise: started, resolve: markStarted } = Promise.withResolvers();
+  const { promise: unblock, resolve: finish } = Promise.withResolvers();
+  const queue = new OfflineCaptureQueue({
+    storage: new MemoryQueueStore(),
+    isOnline: () => false,
+    preparePhoto: async () => {
+      markStarted();
+      await unblock;
+      return null;
+    },
+  });
+  await queue.enqueue(makeBlob([1]), { needsPreparation: true });
+  const processing = queue.flush();
+  await started;
+
+  // Act
+  const next = await queue.enqueue(makeBlob([2]), { needsPreparation: true });
+
+  // Assert
+  try {
+    assert.equal((await queue.listItems()).length, 2);
+    assert.equal(next.status, "pending");
+    assert.equal(next.needsPreparation, true);
+  } finally {
+    finish();
+    await processing;
+  }
+});
+
+test("a failed photo adjustment still uploads the original on sync", async () => {
+  // Arrange
+  const original = makeBlob([1, 2, 3]);
+  let form;
+  const queue = new OfflineCaptureQueue({
+    storage: new MemoryQueueStore(),
+    preparePhoto: async () => { throw new Error("could not adjust"); },
+    fetchImpl: async (_url, request) => {
+      form = request.body;
+      return Response.json({ id: 1 }, { status: 201 });
+    },
+  });
+  await queue.enqueue(original, { needsPreparation: true });
+
+  // Act
+  const result = await queue.flush();
+
+  // Assert
+  assert.equal(result.uploaded, 1);
+  assert.deepEqual(await form.get("file").arrayBuffer(), await original.arrayBuffer());
+  assert.equal(form.has("cropped_file"), false);
 });
 
 test("auto-flush on online event transitions pending -> uploading -> synced and releases blob", async () => {
@@ -431,6 +517,34 @@ test("classifyUploadStatus and flush mark 413/422 failed without blocking subseq
   assert.equal(items[1].status, "failed");
   assert.equal(items[2].status, "synced");
   assert.equal(items[2].receiptId, 303);
+});
+
+test("a false receipt edge at the photo border keeps the full photo", () => {
+  // Arrange: the scanner picked the edge of the frame instead of the paper.
+  const corners = {
+    topLeft: { x: 30, y: 225 }, topRight: { x: 1356, y: 144 },
+    bottomRight: { x: 1647, y: 2349 }, bottomLeft: { x: 0, y: 2397 },
+  };
+
+  // Act
+  const bounds = planReceiptCrop(corners, 1807, 2400);
+
+  // Assert
+  assert.equal(bounds, null);
+});
+
+test("interior receipt edges give padded rectangular crop bounds", () => {
+  // Arrange
+  const corners = {
+    topLeft: { x: 220.5, y: 110 }, topRight: { x: 550, y: 100.5 },
+    bottomRight: { x: 620, y: 850.5 }, bottomLeft: { x: 200, y: 880 },
+  };
+
+  // Act
+  const bounds = planReceiptCrop(corners, 800, 1000);
+
+  // Assert
+  assert.deepEqual(bounds, { x: 189, y: 89, width: 442, height: 802 });
 });
 
 test("planAutoCropSource and validateAutoCropOutput preserve tall receipts and reject bad crops", () => {

@@ -149,6 +149,7 @@ class ReceiptOut(BaseModel):
     unreadable_reason: str | None = None
     duplicate: bool = False
     image_path: str
+    preview_path: str | None = Field(default=None, exclude=True)
     image_size_bytes: int
     image_sha256: str
     image_url: str

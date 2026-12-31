@@ -347,6 +347,7 @@ _RECEIPTS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("is_manual_edit", "INTEGER NOT NULL DEFAULT 0"),
     ("manual_overrides_json", "TEXT"),
     ("missing_image", "INTEGER NOT NULL DEFAULT 0"),
+    ("preview_path", "TEXT"),
     ("currency", "TEXT NOT NULL DEFAULT 'USD'"),
     ("fx_usd_per_unit", "REAL NOT NULL DEFAULT 1.0"),
     (
@@ -542,6 +543,7 @@ def _row_to_receipt_out(
         unreadable_reason=row["unreadable_reason"],
         duplicate=duplicate,
         image_path=row["image_path"],
+        preview_path=row["preview_path"],
         image_size_bytes=row["image_size_bytes"],
         image_sha256=row["image_sha256"],
         image_url=f"/api/receipts/{rid}/image",
@@ -984,6 +986,7 @@ class ReceiptRepository:
         enrichment_error: str | None,
         extraction: ReceiptExtraction,
         chunks: Sequence[ChunkRecord],
+        preview_path: str | None = None,
     ) -> ReceiptOut:
         now = _utc_now()
         chunks_total, chunks_succeeded, chunks_failed = summarize_chunk_counts(
@@ -1000,9 +1003,9 @@ class ReceiptRepository:
                     receipt_date,
                     subtotal, tax, fees, total, ocr_total, card_last4, raw_text,
                     chunks_total, chunks_succeeded, chunks_failed, created_at, updated_at,
-                    currency
+                    currency, preview_path
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?)
+                ?, ?, ?, ?, ?)
                 """,
                 (
                     status,
@@ -1030,6 +1033,7 @@ class ReceiptRepository:
                     now,
                     now,
                     _extraction_currency(extraction),
+                    preview_path,
                 ),
             )
             rid = int(cur.lastrowid)
@@ -1053,6 +1057,7 @@ class ReceiptRepository:
         extraction: ReceiptExtraction,
         chunks: Sequence[ChunkRecord],
         ocr_total: float | None = None,
+        preview_path: str | None = None,
     ) -> ReceiptOut | None:
         now = _utc_now()
         chunks_total, chunks_succeeded, chunks_failed = summarize_chunk_counts(
@@ -1078,7 +1083,7 @@ class ReceiptRepository:
                     chunks_total = ?, chunks_succeeded = ?, chunks_failed = ?,
                     dup_check_status = 'checked_clear', dup_of_receipt_id = NULL,
                     dup_skip_reason = NULL,
-                    updated_at = ?
+                    preview_path = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -1104,6 +1109,7 @@ class ReceiptRepository:
                     chunks_total,
                     chunks_succeeded,
                     chunks_failed,
+                    preview_path,
                     now,
                     receipt_id,
                 ),
@@ -2436,14 +2442,14 @@ class ReceiptRepository:
             (receipt_id, name, patch.price, store_type, receipt_id),
         )
 
-    def delete_receipt(self, receipt_id: int) -> str | None:
-        with self._connect() as conn:
+    def delete_receipt(self, receipt_id: int) -> tuple[str, ...]:
+        with self._write_transaction() as conn:
             row = conn.execute(
-                "SELECT image_path FROM receipts WHERE id = ?", (receipt_id,)
+                "SELECT image_path, preview_path FROM receipts WHERE id = ?",
+                (receipt_id,),
             ).fetchone()
             if row is None:
-                return None
-            image_path = str(row["image_path"])
+                return ()
             conn.execute(
                 (
                     "UPDATE receipts SET dup_of_receipt_id = NULL WHERE "
@@ -2452,15 +2458,15 @@ class ReceiptRepository:
                 (receipt_id,),
             )
             conn.execute("DELETE FROM receipts WHERE id = ?", (receipt_id,))
-            return image_path
+            return tuple(path for path in row if path is not None)
 
-    def count_receipts_with_image_path(self, image_path: str) -> int:
+    def has_media_reference(self, path: str) -> bool:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT COUNT(*) FROM receipts WHERE image_path = ?",
-                (image_path,),
+                "SELECT 1 FROM receipts WHERE image_path = ? OR preview_path = ? LIMIT 1",
+                (path, path),
             ).fetchone()
-            return int(row[0]) if row else 0
+            return row is not None
 
     def resolve_duplicate_keep_both(self, receipt_id: int) -> ReceiptOut | None:
         now = _utc_now()

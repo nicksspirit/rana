@@ -173,47 +173,74 @@ def test_exact_hash_trial_identical_vs_recompressed() -> None:
     assert trial.passed is True
 
 
-def test_benchmark_cli_offline_runner_and_outputs(tmp_path: Path) -> None:
+def test_benchmark_cli_reports_deterministic_fixture_scores_by_condition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rana import app as app_module
+    from rana.providers import ProviderRegistry
+
+    class FixtureProvider:
+        name = "ocria-nano"
+        kind = "local"
+
+        def status(self) -> tuple[bool, str]:
+            return True, "fixture"
+
+        def extract(self, image_bytes: bytes, mime_type: str, *, timeout_s: float = 30.0) -> ReceiptExtraction:
+            marker = image_bytes[-1]
+            if marker == 1:
+                return ReceiptExtraction(
+                    raw_text="SAFEWAY MILK 5.00 TOTAL 5.00",
+                    merchant="Safeway",
+                    total=5.00,
+                    line_items=[LineItem(name="MILK", canonical_name="Milk", price=5.00)],
+                )
+            return ReceiptExtraction(
+                raw_text="TARGET BREAD 10.00 EGGS TOTAL 20.00",
+                merchant="Target",
+                total=20.00,
+                line_items=[
+                    LineItem(name="BREAD", canonical_name="Bread", price=10.00),
+                    LineItem(name="EGGS", canonical_name="Eggs", price=10.00),
+                ],
+            )
+
+    monkeypatch.setattr(
+        app_module.ProviderRegistry,
+        "from_settings",
+        lambda settings: ProviderRegistry({"ocria-nano": FixtureProvider()}),
+    )
     ds = tmp_path / "golden_fixture"
     ds.mkdir()
-    (ds / "r1.jpg").write_bytes(make_readable_image(fmt="JPEG", width=400, seed=1))
-    (ds / "r2.jpg").write_bytes(make_readable_image(fmt="JPEG", width=420, seed=2))
-
+    (ds / "clean.jpg").write_bytes(make_readable_image(fmt="JPEG", width=400, seed=1) + b"\x01")
+    (ds / "messy.jpg").write_bytes(make_readable_image(fmt="JPEG", width=420, seed=2) + b"\x02")
     with (ds / "labels.csv").open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(
-            [
-                "filename",
-                "condition",
-                "expected_merchant",
-                "expected_total",
-                "expected_item_count",
-            ]
-        )
-        writer.writerow(["r1.jpg", "clean_scan", "Safeway", "5.00", "1"])
-        writer.writerow(["r2.jpg", "messy_photo", "Target", "10.00", "2"])
+        writer.writerow(["filename", "condition", "expected_raw_text", "expected_line_items", "expected_normalized_names", "expected_merchant", "expected_total", "expected_item_count"])
+        writer.writerow(["clean.jpg", "clean_scan", "SAFEWAY MILK 5.00 TOTAL 5.00", "MILK", "Milk", "Safeway", "5.00", "1"])
+        writer.writerow(["messy.jpg", "messy_photo", "TARGET BREAD 10.00 EGGS TOTAL 10.00", "BREAD|EGGS", "Bread|Eggs", "Target", "10.00", "2"])
 
-    labels = load_benchmark_labels(ds / "labels.csv")
-    assert len(labels) == 2
+    outputs = []
+    for n in (1, 2):
+        out = tmp_path / f"report-{n}.json"
+        assert benchmark_main(["--dataset", str(ds), "--offline-only", "--json-out", str(out)]) == 0
+        outputs.append(json.loads(out.read_text(encoding="utf-8")))
 
-    json_out = tmp_path / "out" / "report.json"
-    md_out = tmp_path / "out" / "report.md"
-    rc = benchmark_main(
-        [
-            "--dataset",
-            str(ds),
-            "--offline-only",
-            "--exact-hash-trial",
-            "--json-out",
-            str(json_out),
-            "--md-out",
-            str(md_out),
-        ]
-    )
-    assert rc == 0
-    assert json_out.exists()
-    assert md_out.exists()
-    parsed = json.loads(json_out.read_text(encoding="utf-8"))
-    assert parsed["overall"]["total_cases"] == 2
-    assert parsed["overall"]["error_count"] == 0
-    assert parsed["exact_hash_trial"]["passed"] is True
+    def without_timing(report: dict) -> dict:
+        report = json.loads(json.dumps(report))
+        report["overall"].pop("mean_latency_s")
+        for summary in report["by_condition"].values():
+            summary.pop("mean_latency_s")
+        for score in report["scores"]:
+            score.pop("latency_s")
+        return report
+
+    assert without_timing(outputs[0]) == without_timing(outputs[1])
+    assert outputs[0]["by_condition"]["clean_scan"]["raw_text_score"] == 1.0
+    assert outputs[0]["by_condition"]["clean_scan"]["line_items_match_rate"] == 1.0
+    assert outputs[0]["by_condition"]["clean_scan"]["total_accuracy"] == 1.0
+    assert outputs[0]["by_condition"]["clean_scan"]["normalized_names_accuracy"] == 0.0
+    assert outputs[0]["by_condition"]["messy_photo"]["raw_text_score"] == 0.875
+    assert outputs[0]["by_condition"]["messy_photo"]["line_items_match_rate"] == 1.0
+    assert outputs[0]["by_condition"]["messy_photo"]["total_accuracy"] == 0.0
+    assert outputs[0]["by_condition"]["messy_photo"]["normalized_names_accuracy"] == 1.0

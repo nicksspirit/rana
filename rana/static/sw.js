@@ -1,10 +1,11 @@
-const CACHE_NAME = "rana-shell-v18";
+const CACHE_NAME = "rana-shell-v23";
 const APP_SHELL = [
   "/",
   "/manifest.webmanifest",
   "/static/styles.css",
   "/static/queue.js",
   "/static/autocrop.js",
+  "/static/orientation.js",
   "/static/vendor/scanic.js",
   "/static/views.js",
   "/static/app.js",

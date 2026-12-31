@@ -172,6 +172,8 @@ export class OfflineCaptureQueue {
     this.fetchImpl =
       options.fetchImpl || (typeof fetch === "function" ? fetch.bind(globalThis) : null);
     this.hashImpl = options.hashImpl || null;
+    this.preparePhoto = options.preparePhoto || (() => null);
+    this.isOnline = options.isOnline || (() => globalThis.navigator?.onLine !== false);
     this.eventTarget =
       options.eventTarget || (typeof window !== "undefined" ? window : new EventTarget());
     this.doc = options.doc !== undefined ? options.doc : typeof document !== "undefined" ? document : null;
@@ -201,7 +203,7 @@ export class OfflineCaptureQueue {
     return [...items].sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
   }
 
-  async enqueue(fileOrBlob, { filename, mimeType, provider, croppedBlob = null } = {}) {
+  async enqueue(fileOrBlob, { filename, mimeType, provider, croppedBlob = null, needsPreparation = false } = {}) {
     const bytes =
       fileOrBlob instanceof Uint8Array
         ? fileOrBlob
@@ -244,6 +246,7 @@ export class OfflineCaptureQueue {
       sizeBytes,
       blob: storedBlob,
       croppedBlob: storedCroppedBlob,
+      needsPreparation: needsPreparation && !storedCroppedBlob,
       provider: provider || null,
       status: "pending",
       attempts: 0,
@@ -286,6 +289,21 @@ export class OfflineCaptureQueue {
     return this._flushPromise;
   }
 
+  async _prepareItem(item) {
+    let croppedBlob = null;
+    try {
+      croppedBlob = await this.preparePhoto(item.blob);
+    } catch {
+      // An adjustment failure must not block or discard the original.
+    }
+    const current = await this.storage.get(item.id);
+    if (!current?.needsPreparation) return current;
+    const prepared = { ...current, croppedBlob, needsPreparation: false };
+    await this.storage.put(prepared);
+    this._emit("change", { items: await this.listItems() });
+    return prepared;
+  }
+
   async _runFlush() {
     if (!this.fetchImpl) {
       throw new Error("fetchImpl is required to flush captures");
@@ -295,12 +313,18 @@ export class OfflineCaptureQueue {
     let failed = 0;
     let stopped = false;
 
-    while (!stopped) {
+    const pending = (item) => item?.status === "pending" || item?.status === "retrying";
+    while (true) {
       const items = await this.listItems();
-      const queue = items.filter((item) => item.status === "pending" || item.status === "retrying");
+      const canUpload = !stopped && this.isOnline();
+      const queue = items.filter((item) => pending(item) && (canUpload || item.needsPreparation));
       if (!queue.length) break;
 
-      for (const item of queue) {
+      for (const queued of queue) {
+        let item = await this.storage.get(queued.id);
+        if (!pending(item)) continue;
+        if (item.needsPreparation) item = await this._prepareItem(item);
+        if (!pending(item) || stopped || !this.isOnline()) continue;
         const uploadingItem = {
           ...item,
           status: "uploading",
@@ -381,7 +405,6 @@ export class OfflineCaptureQueue {
           await this.storage.put(retryingItem);
           this._emit("change", { items: await this.listItems() });
           stopped = true;
-          break;
         }
       }
     }
@@ -392,10 +415,14 @@ export class OfflineCaptureQueue {
   async checkHealthAndFlush() {
     if (!this.fetchImpl) return false;
     const items = await this.listItems();
-    const hasPending = items.some((i) => i.status === "pending" || i.status === "retrying");
-    if (!hasPending) return false;
+    const pending = items.filter((i) => i.status === "pending" || i.status === "retrying");
+    if (!pending.length) return false;
 
     try {
+      if (pending.some((i) => i.needsPreparation)) {
+        return (await this.flush()).uploaded > 0;
+      }
+      if (!this.isOnline()) return false;
       const res = await this.fetchImpl("/api/health", { method: "GET" });
       if (res.ok) {
         await this.flush();

@@ -701,6 +701,33 @@ body {
   color: var(--ink-muted);
 }
 
+#photo-review {
+  width: min(560px, calc(100% - 32px));
+  padding: 0;
+  color: var(--ink);
+  background: var(--sheet);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sheet);
+}
+
+#photo-review::backdrop {
+  background-color: rgba(20, 25, 35, 0.42);
+}
+
+#photo-review canvas {
+  align-self: center;
+  max-width: 100%;
+  max-height: 60vh;
+  object-fit: contain;
+}
+
+.photo-review-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 /* Modal / Inspection sheet */
 .modal-backdrop {
   position: fixed;

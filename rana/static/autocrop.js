@@ -1,5 +1,5 @@
-// Client-side receipt auto-crop powered by vendored scanic (WASM perspective dewarp).
-// Always falls back cleanly so auto-crop never blocks or drops a receipt.
+// Client-side rectangular crop and orientation; keep the original for upload.
+import { detectReceiptRotation } from "./orientation.js";
 
 let scanicModulePromise = null;
 
@@ -13,7 +13,7 @@ function loadScanic() {
   return scanicModulePromise;
 }
 
-function loadImageFromBlob(blob) {
+export function loadImageFromBlob(blob) {
   return new Promise((resolve, reject) => {
     if (typeof Image === "undefined" || typeof URL === "undefined" || !URL.createObjectURL) {
       reject(new Error("Browser image decoding unavailable"));
@@ -57,19 +57,47 @@ export function validateAutoCropOutput({ srcW, srcH, outW, outH }) {
   return true;
 }
 
-function prepareSourceCanvas(img, width, height) {
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) {
-    throw new Error("Canvas 2D context unavailable");
-  }
-  ctx.drawImage(img, 0, 0, width, height);
-  return canvas;
+export function planReceiptCrop(corners, srcW, srcH) {
+  if (!corners) return null;
+  const points = [corners.topLeft, corners.topRight, corners.bottomRight, corners.bottomLeft];
+  if (points.some((p) => !Number.isFinite(p?.x) || !Number.isFinite(p?.y))) return null;
+  const left = Math.min(...points.map((p) => p.x));
+  const top = Math.min(...points.map((p) => p.y));
+  const right = Math.max(...points.map((p) => p.x));
+  const bottom = Math.max(...points.map((p) => p.y));
+  const margin = Math.min(srcW, srcH) * 0.01;
+  // A frame-bound detection can include the table or miss the paper edge.
+  if (left <= margin || top <= margin || right >= srcW - margin || bottom >= srcH - margin) return null;
+
+  const pad = Math.round(Math.min(right - left, bottom - top) * 0.025);
+  const x = Math.max(0, Math.floor(left) - pad);
+  const y = Math.max(0, Math.floor(top) - pad);
+  const width = Math.min(srcW, Math.ceil(right) + pad) - x;
+  const height = Math.min(srcH, Math.ceil(bottom) + pad) - y;
+  return validateAutoCropOutput({ srcW, srcH, outW: width, outH: height })
+    ? { x, y, width, height }
+    : null;
 }
 
-function canvasToJpegBlob(canvas, quality = 0.9) {
+export function drawReceiptImage(canvas, image, turns = 0, maxDimension = Infinity) {
+  const srcW = image.naturalWidth || image.width;
+  const srcH = image.naturalHeight || image.height;
+  const scale = Math.min(1, maxDimension / Math.max(srcW, srcH));
+  const width = Math.max(1, Math.round(srcW * scale));
+  const height = Math.max(1, Math.round(srcH * scale));
+  canvas.width = turns % 2 ? height : width;
+  canvas.height = turns % 2 ? width : height;
+  const ctx = canvas.getContext("2d", { alpha: false });
+  if (!ctx) throw new Error("Canvas 2D context unavailable");
+  ctx.fillStyle = "white";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate(turns * Math.PI / 2);
+  ctx.drawImage(image, -width / 2, -height / 2, width, height);
+  return ctx;
+}
+
+export function canvasToJpegBlob(canvas, quality = 0.9) {
   return new Promise((resolve, reject) => {
     if (typeof canvas.toBlob !== "function") {
       reject(new Error("canvas.toBlob unavailable"));
@@ -78,7 +106,7 @@ function canvasToJpegBlob(canvas, quality = 0.9) {
     canvas.toBlob(
       (blob) => {
         if (blob) resolve(blob);
-        else reject(new Error("Failed to encode cropped JPEG"));
+        else reject(new Error("Failed to encode receipt JPEG"));
       },
       "image/jpeg",
       quality
@@ -97,87 +125,50 @@ function withTimeout(promise, timeoutMs) {
   });
 }
 
-/**
- * Attempt client-side document detection and perspective dewarp on a receipt image.
- * Returns { croppedBlob, didCrop, reason } and never throws.
- */
-export async function autoCropReceipt(
-  fileOrBlob,
-  { enabled = true, maxDimension = 2400, timeoutMs = 4500 } = {}
-) {
-  if (!enabled) {
-    return { croppedBlob: null, didCrop: false, reason: "disabled" };
-  }
-  if (!fileOrBlob || typeof document === "undefined") {
-    return { croppedBlob: null, didCrop: false, reason: "unsupported-env" };
-  }
+async function cropCanvas(image, maxDimension) {
+  const plan = planAutoCropSource(image.naturalWidth, image.naturalHeight, maxDimension);
+  if (plan.skip) return null;
 
+  const source = document.createElement("canvas");
   try {
-    const work = async () => {
-      let revoke = null;
-      let srcCanvas = null;
-      let outCanvas = null;
-      try {
-        const loaded = await loadImageFromBlob(fileOrBlob);
-        revoke = loaded.revoke;
-        const natW = loaded.img.naturalWidth || loaded.img.width || 0;
-        const natH = loaded.img.naturalHeight || loaded.img.height || 0;
-        const plan = planAutoCropSource(natW, natH, maxDimension);
-        if (plan.skip) {
-          return { croppedBlob: null, didCrop: false, reason: plan.reason };
-        }
+    drawReceiptImage(source, image, 0, maxDimension);
+    const scanic = await loadScanic();
+    await scanic.initialize();
+    const result = await scanic.scanDocument(source, {
+      mode: "detect",
+      maxProcessingDimension: Math.min(800, maxDimension),
+    });
+    if (!result?.success) return null;
+    const bounds = planReceiptCrop(result.corners, source.width, source.height);
+    if (!bounds) return null;
+    const { x, y, width, height } = bounds;
+    const output = document.createElement("canvas");
+    output.width = width;
+    output.height = height;
+    // Use the same source and destination dimensions so the text cannot stretch.
+    output.getContext("2d").drawImage(source, x, y, width, height, 0, 0, width, height);
+    return output;
+  } finally {
+    source.width = source.height = 0;
+  }
+}
 
-        try {
-          srcCanvas = prepareSourceCanvas(loaded.img, plan.width, plan.height);
-        } finally {
-          if (typeof revoke === "function") {
-            revoke();
-            revoke = null;
-          }
-        }
-
-        const scanic = await loadScanic();
-        if (typeof scanic.initialize === "function") {
-          await scanic.initialize();
-        }
-        const result = await scanic.scanDocument(srcCanvas, {
-          mode: "extract",
-          output: "canvas",
-          maxProcessingDimension: Math.min(800, maxDimension),
-        });
-
-        if (!result || !result.success || !result.output) {
-          return { croppedBlob: null, didCrop: false, reason: "fallback-full" };
-        }
-
-        outCanvas = result.output;
-        const outW = outCanvas.width || 0;
-        const outH = outCanvas.height || 0;
-
-        // Reject tiny, narrow, or full-frame no-op crops so OCR keeps full legibility.
-        if (!validateAutoCropOutput({ srcW: plan.width, srcH: plan.height, outW, outH })) {
-          return { croppedBlob: null, didCrop: false, reason: "fallback-full" };
-        }
-
-        const croppedBlob = await canvasToJpegBlob(outCanvas, 0.9);
-        return { croppedBlob, didCrop: true, reason: "cropped" };
-      } finally {
-        if (typeof revoke === "function") {
-          revoke();
-        }
-        if (srcCanvas) {
-          srcCanvas.width = 0;
-          srcCanvas.height = 0;
-        }
-        if (outCanvas) {
-          outCanvas.width = 0;
-          outCanvas.height = 0;
-        }
-      }
-    };
-
-    return await withTimeout(work(), timeoutMs);
+// Returns a separate working JPEG for OCR, or null to keep the original.
+export async function autoCropReceipt(file, { maxDimension = 2400, timeoutMs = 4500 } = {}) {
+  try {
+    const { img, revoke } = await loadImageFromBlob(file);
+    try {
+      const crop = await withTimeout(cropCanvas(img, maxDimension), timeoutMs).catch(() => null);
+      const canvas = document.createElement("canvas");
+      const ctx = drawReceiptImage(canvas, crop || img, 0, 1000);
+      const turns = detectReceiptRotation(ctx.getImageData(0, 0, canvas.width, canvas.height));
+      if (!turns) return crop ? await canvasToJpegBlob(crop) : null;
+      drawReceiptImage(canvas, crop || img, turns);
+      return await canvasToJpegBlob(canvas);
+    } finally {
+      revoke();
+    }
   } catch {
-    return { croppedBlob: null, didCrop: false, reason: "fallback-full" };
+    return null;
   }
 }

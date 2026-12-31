@@ -65,7 +65,7 @@
       <div class="capture-dock-top">
         <div>
           <h2 id="capture-heading" class="section-title">Capture receipt</h2>
-          <p class="section-sub">Snap a photo or drop a JPG, PNG, or PDF. Captures save offline and sync when connected.</p>
+          <p class="section-sub">Snap a photo or drop a JPG, PNG, or PDF. Captures go straight to the queue and sync when connected.</p>
         </div>
 
         <label class="toggle-control" for="autocrop-toggle">
@@ -73,7 +73,7 @@
           <span class="toggle-track" aria-hidden="true">
             <span class="toggle-thumb"></span>
           </span>
-          <span class="toggle-label">Auto-crop</span>
+          <span class="toggle-label">Auto-crop &amp; rotate</span>
         </label>
       </div>
 
@@ -231,6 +231,21 @@
       </div>
     </section>
   </main>
+
+  <dialog id="photo-review" aria-labelledby="photo-review-title">
+    <div class="modal-header">
+      <h2 id="photo-review-title" class="modal-title">Adjust receipt photo</h2>
+    </div>
+    <form class="modal-body" method="dialog">
+      <canvas role="img" aria-label="Receipt photo preview"></canvas>
+      <div class="photo-review-actions">
+        <button class="btn btn-ghost" type="submit" value="cancel">Cancel</button>
+        <button class="btn btn-secondary" type="button" data-original>Show original</button>
+        <button class="btn btn-secondary" type="button" data-rotate>Rotate right</button>
+        <button class="btn btn-primary" type="submit" value="use">Save photo</button>
+      </div>
+    </form>
+  </dialog>
 
   <div id="detail-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="detail-title">
     <div class="modal-sheet">
