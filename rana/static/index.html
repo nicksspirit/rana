@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#1d4ed8">
+  <meta name="description" content="Local-first receipt ledger with offline capture and OCR">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <title>Rana — Receipt ledger</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png">
+  <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 3h14v18l-2.5-1.5L14 21l-2-1.5L10 21l-2.5-1.5L5 21V3z"/>
+            <path d="M9 8h6M9 12h6M9 16h4"/>
+          </svg>
+        </span>
+        <h1 class="brand-title">Rana</h1>
+      </div>
+
+      <nav class="nav-tabs" aria-label="Primary sections">
+        <button id="nav-receipts-tab" class="nav-tab active" type="button" data-view="receipts">Receipts</button>
+        <button id="nav-backlog-tab" class="nav-tab" type="button" data-view="backlog">
+          Backlog <span id="nav-backlog-count" class="nav-count" hidden>0</span>
+        </button>
+        <button id="nav-dashboard-tab" class="nav-tab" type="button" data-view="dashboard">Dashboard</button>
+        <button id="nav-backup-tab" class="nav-tab" type="button" data-view="backup">Backup</button>
+      </nav>
+
+      <div class="topbar-controls">
+        <span id="network-pill" class="status-tag status-online" role="status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="network-label">Online</span>
+        </span>
+
+        <button id="install-btn" class="btn btn-secondary btn-sm" type="button" hidden>
+          <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16"/>
+          </svg>
+          <span>Install app</span>
+        </button>
+
+        <label class="provider-wrap" for="provider-select">
+          <span class="sr-only">OCR provider</span>
+          <select id="provider-select" class="select-control" aria-label="OCR provider">
+            <option value="ocria-nano">ocria-nano (local)</option>
+          </select>
+        </label>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="toast-banner" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <section class="sheet capture-dock" id="capture-dropzone" aria-labelledby="capture-heading">
+      <div class="capture-dock-top">
+        <div>
+          <h2 id="capture-heading" class="section-title">Capture receipt</h2>
+          <p class="section-sub">Snap a photo or drop a JPG, PNG, or PDF. Captures save offline and sync when connected.</p>
+        </div>
+
+        <label class="toggle-control" for="autocrop-toggle">
+          <input id="autocrop-toggle" type="checkbox" checked>
+          <span class="toggle-track" aria-hidden="true">
+            <span class="toggle-thumb"></span>
+          </span>
+          <span class="toggle-label">Auto-crop</span>
+        </label>
+      </div>
+
+      <div class="capture-actions">
+        <button id="snap-btn" class="btn btn-primary btn-lg" type="button">
+          <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+            <circle cx="12" cy="13" r="4"/>
+          </svg>
+          <span>Snap receipt</span>
+        </button>
+        <button id="choose-btn" class="btn btn-secondary btn-lg" type="button">
+          <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="2"/>
+            <circle cx="8.5" cy="8.5" r="1.5"/>
+            <path d="M21 15l-5-5L5 21"/>
+          </svg>
+          <span>Choose file</span>
+        </button>
+      </div>
+
+      <div class="perforation" aria-hidden="true"></div>
+
+      <div class="queue-inline" id="queue-section" aria-labelledby="queue-heading">
+        <div class="queue-inline-header">
+          <div class="queue-inline-title">
+            <h3 id="queue-heading" class="subsection-title">Upload queue</h3>
+            <div id="queue-summary" class="summary-tags" aria-label="Queue summary"></div>
+          </div>
+          <div class="queue-actions">
+            <button id="sync-now-btn" class="btn btn-secondary btn-sm" type="button">
+              <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+                <path d="M3 3v5h5"/>
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/>
+                <path d="M16 16h5v5"/>
+              </svg>
+              <span>Sync now</span>
+            </button>
+            <button id="clear-synced-btn" class="btn btn-ghost btn-sm" type="button">Clear synced</button>
+          </div>
+        </div>
+        <ul id="queue-list" class="queue-list"></ul>
+        <p id="queue-empty" class="empty-inline">No queued captures</p>
+      </div>
+
+      <input id="camera-input" type="file" accept="image/*" capture="environment" hidden>
+      <input id="file-input" type="file" accept="image/jpeg,image/png,application/pdf,.pdf" hidden>
+    </section>
+
+    <details class="sheet batch-drawer" id="batch-drawer">
+      <summary class="batch-drawer-summary">
+        <div class="batch-drawer-title">
+          <h2 class="section-title">Batch import</h2>
+          <span id="batch-summary-meta" class="mono-meta">From this device</span>
+        </div>
+        <span class="batch-drawer-chevron" aria-hidden="true">▾</span>
+      </summary>
+      <div class="batch-drawer-body">
+        <div class="batch-files">
+          <button id="batch-choose-files-btn" class="btn btn-primary btn-sm" type="button">Choose files</button>
+          <span class="mono-meta">Select several receipts from this device. Progress shows in the Upload queue.</span>
+          <input id="batch-files-input" type="file" accept="image/jpeg,image/png,application/pdf,.pdf" multiple hidden>
+        </div>
+      </div>
+    </details>
+
+    <section class="sheet ledger-section" id="receipts-section" aria-labelledby="receipts-heading">
+      <div class="section-header">
+        <div class="section-header-left">
+          <h2 id="receipts-heading" class="section-title">Ledger</h2>
+          <span id="receipts-count" class="mono-meta">0 receipts</span>
+        </div>
+
+        <div class="filter-tabs" role="tablist" aria-label="Filter receipts by status">
+          <button class="filter-tab active" type="button" data-filter="all" role="tab" aria-selected="true">All</button>
+          <button class="filter-tab" type="button" data-filter="ok" role="tab" aria-selected="false">OK</button>
+          <button class="filter-tab" type="button" data-filter="partial" role="tab" aria-selected="false">Partial</button>
+          <button class="filter-tab" type="button" data-filter="unreadable" role="tab" aria-selected="false">Unreadable</button>
+        </div>
+      </div>
+
+      <div id="receipts-list" class="ledger-list"></div>
+      <p id="receipts-empty" class="empty-state" hidden>No receipts match this filter</p>
+    </section>
+
+    <section class="sheet ledger-section" id="backlog-section" aria-labelledby="backlog-heading" hidden>
+      <div class="section-header">
+        <div class="section-header-left">
+          <h2 id="backlog-heading" class="section-title">Backlog</h2>
+          <span id="backlog-count" class="mono-meta">0 needing review</span>
+        </div>
+        <div class="queue-actions">
+          <button id="check-images-btn" class="btn btn-secondary btn-sm" type="button">Check missing images</button>
+        </div>
+      </div>
+
+      <div id="alias-suggestions-banner" class="alias-banner" hidden></div>
+
+      <div class="filter-tabs" id="backlog-filter-tabs" role="tablist" aria-label="Filter backlog by reason">
+        <button class="filter-tab active" type="button" data-backlog-reason="all" role="tab" aria-selected="true">All</button>
+        <button class="filter-tab" type="button" data-backlog-reason="low_confidence" role="tab" aria-selected="false">Low confidence</button>
+        <button class="filter-tab" type="button" data-backlog-reason="totals_mismatch" role="tab" aria-selected="false">Totals mismatch</button>
+        <button class="filter-tab" type="button" data-backlog-reason="suspected_duplicate" role="tab" aria-selected="false">Duplicates</button>
+        <button class="filter-tab" type="button" data-backlog-reason="missing_image" role="tab" aria-selected="false">Missing image</button>
+        <button class="filter-tab" type="button" data-backlog-reason="unreadable" role="tab" aria-selected="false">Unreadable</button>
+      </div>
+
+      <div id="backlog-list" class="ledger-list"></div>
+      <p id="backlog-empty" class="empty-state" hidden>Backlog is clear</p>
+    </section>
+
+    <section class="sheet ledger-section" id="dashboard-section" aria-labelledby="dashboard-heading" hidden>
+      <div class="section-header">
+        <div class="section-header-left">
+          <h2 id="dashboard-heading" class="section-title">Dashboard &amp; Price Analytics</h2>
+        </div>
+      </div>
+
+      <form id="dashboard-filter-form" class="dashboard-filters">
+        <input id="dash-q-input" class="input-control" type="search" placeholder="Search items, variants, or stores..." aria-label="Search items">
+        <input id="dash-from-input" class="input-control" type="date" aria-label="From date">
+        <input id="dash-to-input" class="input-control" type="date" aria-label="To date">
+        <button class="btn btn-primary btn-sm" type="submit">Apply</button>
+        <button id="dash-clear-btn" class="btn btn-ghost btn-sm" type="button">Clear</button>
+      </form>
+
+      <div id="dashboard-content"></div>
+    </section>
+
+    <section class="sheet ledger-section" id="backup-section" aria-labelledby="backup-heading" hidden>
+      <div class="section-header">
+        <div class="section-header-left">
+          <h2 id="backup-heading" class="section-title">Paired Backup &amp; Restore</h2>
+        </div>
+      </div>
+
+      <div id="backup-status-banner" class="toast" role="status" aria-live="polite" hidden></div>
+
+      <div class="habits-grid">
+        <div class="habit-card">
+          <h3 class="sub-title">Export paired backup</h3>
+          <p class="section-sub">Download <code>rana.db</code> and all receipt images together as a single <code>.zip</code> archive.</p>
+          <button id="backup-download-btn" class="btn btn-primary btn-sm" type="button">Download paired backup (.zip)</button>
+        </div>
+
+        <div class="habit-card">
+          <h3 class="sub-title">Restore paired backup</h3>
+          <p class="section-sub">Restore a previously exported <code>.zip</code> backup. Missing image folders will be flagged clearly.</p>
+          <form id="backup-restore-form" class="dashboard-filters">
+            <input id="backup-file-input" class="input-control" type="file" accept=".zip,application/zip" required aria-label="Backup zip file">
+            <button class="btn btn-secondary btn-sm" type="submit">Restore backup</button>
+          </form>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="detail-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="detail-title">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <h2 id="detail-title" class="modal-title">Receipt</h2>
+          <span id="detail-status-badge" class="tag"></span>
+        </div>
+        <button id="modal-close-btn" class="btn btn-ghost btn-icon" type="button" aria-label="Close receipt details">
+          <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
+
+      <div id="detail-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <input id="retake-camera-input" type="file" accept="image/*" capture="environment" hidden>
+  <input id="retake-file-input" type="file" accept="image/jpeg,image/png,application/pdf,.pdf" hidden>
+  <input id="reattach-file-input" type="file" accept="image/jpeg,image/png,application/pdf,.pdf" hidden>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
